@@ -83,6 +83,27 @@ int main(void) {
 "#,
             ),
             preset_item(
+                "cpp",
+                r#"#include <iostream>
+#include <vector>
+
+int main() {
+    const int N = 1000000;
+    std::vector<char> is_prime(N + 1, 1);
+    is_prime[0] = is_prime[1] = 0;
+    for (int i = 2; i * i <= N; ++i) {
+        if (is_prime[i]) {
+            for (int j = i * i; j <= N; j += i) is_prime[j] = 0;
+        }
+    }
+    int count = 0;
+    for (int i = 2; i <= N; ++i) if (is_prime[i]) ++count;
+    std::cout << "Primes up to " << N << ": " << count << "\n";
+    return 0;
+}
+"#,
+            ),
+            preset_item(
                 "rust",
                 r#"fn main() {
     let n: usize = 1_000_000;
@@ -102,6 +123,33 @@ int main(void) {
     }
     let count = is_prime.iter().filter(|&&p| p).count();
     println!("Primes up to {}: {}", n, count);
+}
+"#,
+            ),
+            preset_item(
+                "zig",
+                r#"const std = @import("std");
+
+pub fn main(init: std.process.Init) !void {
+    const n: usize = 1_000_000;
+    const is_prime = try std.heap.page_allocator.alloc(bool, n + 1);
+    defer std.heap.page_allocator.free(is_prime);
+    @memset(is_prime, true);
+    is_prime[0] = false;
+    is_prime[1] = false;
+    var i: usize = 2;
+    while (i * i <= n) : (i += 1) {
+        if (is_prime[i]) {
+            var j: usize = i * i;
+            while (j <= n) : (j += i) is_prime[j] = false;
+        }
+    }
+    var count: usize = 0;
+    for (is_prime) |p| if (p) { count += 1; };
+    var buf: [64]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(init.io, &buf);
+    try stdout.interface.print("Primes up to {d}: {d}\n", .{ n, count });
+    try stdout.interface.flush();
 }
 "#,
             ),
@@ -132,6 +180,44 @@ func main() {
 	}
 	fmt.Printf("Primes up to %d: %d\n", n, count)
 }
+"#,
+            ),
+            preset_item(
+                "java",
+                r#"import java.util.Arrays;
+
+public class Main {
+    public static void main(String[] args) {
+        int n = 1_000_000;
+        boolean[] isPrime = new boolean[n + 1];
+        Arrays.fill(isPrime, true);
+        isPrime[0] = isPrime[1] = false;
+        for (int i = 2; i * i <= n; i++) {
+            if (isPrime[i]) {
+                for (int j = i * i; j <= n; j += i) isPrime[j] = false;
+            }
+        }
+        int count = 0;
+        for (int i = 2; i <= n; i++) if (isPrime[i]) count++;
+        System.out.println("Primes up to " + n + ": " + count);
+    }
+}
+"#,
+            ),
+            preset_item(
+                "typescript",
+                r#"const N: number = 1_000_000;
+const isPrime = new Uint8Array(N + 1);
+isPrime.fill(1);
+isPrime[0] = isPrime[1] = 0;
+for (let i = 2; i * i <= N; i++) {
+  if (isPrime[i]) {
+    for (let j = i * i; j <= N; j += i) isPrime[j] = 0;
+  }
+}
+let count = 0;
+for (let i = 2; i <= N; i++) if (isPrime[i]) count++;
+console.log(`Primes up to ${N}: ${count}`);
 "#,
             ),
             preset_item(

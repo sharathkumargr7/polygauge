@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local runtime history & exported reports
+polygauge_history.json
+polybench_history.json
+publish_github.bat
+report.md
+report.csv
+report.json
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

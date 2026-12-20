@@ -1,0 +1,14 @@
+[package]
+name = "polygauge"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Zero-dependency polyglot performance & OS memory benchmarking studio (CLI + Web UI)"
+keywords = ["benchmark", "profiler", "memory", "polyglot", "performance"]
+categories = ["development-tools::profiling", "command-line-utilities"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

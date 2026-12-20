@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  build-and-test:
+    name: Test & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run unit tests
+        run: cargo test --verbose
+
+      - name: Build release binary
+        run: cargo build --release --verbose
+
+      - name: Smoke test CLI (`langs` and `help`)
+        shell: bash
+        run: |
+          if [ -f target/release/polygauge.exe ]; then
+            ./target/release/polygauge.exe help
+            ./target/release/polygauge.exe langs
+          else
+            ./target/release/polygauge help
+            ./target/release/polygauge langs
+          fi
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets

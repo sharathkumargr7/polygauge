@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PolyGauge — Polyglot Performance &amp; Memory Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">PG</div>
+      <div>
+        <div class="brand-title">PolyGauge <span class="badge-native">Rust Native</span></div>
+        <div class="brand-sub">Any-Language Performance &amp; OS Memory Profiler</div>
+      </div>
+    </div>
+
+    <nav class="nav-tabs" role="tablist">
+      <button class="nav-tab active" data-view="arena">Arena</button>
+      <button class="nav-tab" data-view="languages">Languages <span id="langCountBadge" class="pill-count">0</span></button>
+      <button class="nav-tab" data-view="history">History</button>
+    </nav>
+
+    <div class="system-pills" id="systemPills">
+      <span class="sys-pill">Detecting system...</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ==================== ARENA VIEW ==================== -->
+    <section id="view-arena" class="view active">
+      <div class="toolbar card">
+        <div class="toolbar-group">
+          <label class="field-inline">
+            <span>Preset</span>
+            <select id="presetSelect"></select>
+          </label>
+          <button id="loadPresetBtn" class="btn btn-secondary">Load Preset</button>
+        </div>
+
+        <div class="toolbar-divider"></div>
+
+        <div class="toolbar-group">
+          <label class="field-inline">
+            <span>Add Language</span>
+            <select id="addLangSelect"></select>
+          </label>
+          <button id="addTargetBtn" class="btn btn-secondary">+ Add Card</button>
+        </div>
+
+        <div class="toolbar-divider"></div>
+
+        <div class="toolbar-group">
+          <label class="field-inline">
+            <span>Warmup</span>
+            <input id="warmupInput" type="number" min="0" max="20" value="1" class="input-xs" />
+          </label>
+          <label class="field-inline">
+            <span>Runs</span>
+            <input id="runsInput" type="number" min="1" max="50" value="5" class="input-xs" />
+          </label>
+          <label class="field-inline">
+            <span>Timeout (s)</span>
+            <input id="timeoutInput" type="number" min="1" max="300" value="30" class="input-xs" />
+          </label>
+          <button id="toggleStdinBtn" class="btn btn-ghost">Stdin</button>
+          <button id="runBenchmarkBtn" class="btn btn-primary">
+            <span class="btn-spinner" id="runSpinner" hidden></span>
+            <span id="runBtnLabel">Run Benchmark</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="stdinPanel" class="card stdin-panel" hidden>
+        <div class="section-head">
+          <h3>Shared Standard Input (stdin)</h3>
+          <span class="muted">Fed to every target on each run</span>
+        </div>
+        <textarea id="stdinInput" rows="3" placeholder="Optional stdin payload..."></textarea>
+      </div>
+
+      <div id="targetsGrid" class="targets-grid"></div>
+
+      <!-- RESULTS SECTION -->
+      <div id="resultsSection" class="results-section" hidden>
+        <div class="results-header">
+          <div>
+            <h2>Benchmark Results</h2>
+            <p class="muted" id="resultsMeta"></p>
+          </div>
+          <div class="export-actions">
+            <button id="exportMdBtn" class="btn btn-secondary">Copy Markdown</button>
+            <button id="exportCsvBtn" class="btn btn-secondary">Download CSV</button>
+            <button id="exportJsonBtn" class="btn btn-secondary">Download JSON</button>
+          </div>
+        </div>
+
+        <div id="summaryCards" class="summary-cards"></div>
+
+        <div class="charts-grid">
+          <div class="card chart-card">
+            <div class="section-head">
+              <h3>Execution Time (Median + Min/Max Range)</h3>
+              <span class="muted">Lower is faster</span>
+            </div>
+            <div id="timeChart" class="chart-host"></div>
+          </div>
+
+          <div class="card chart-card">
+            <div class="section-head">
+              <h3>Peak Memory Usage (RSS / Working Set)</h3>
+              <span class="muted">Lower is lighter</span>
+            </div>
+            <div id="memoryChart" class="chart-host"></div>
+          </div>
+        </div>
+
+        <div class="card chart-card">
+          <div class="section-head">
+            <h3>Memory Footprint Over Time</h3>
+            <span class="muted">Sampled OS working set (RSS) during median run</span>
+          </div>
+          <div id="timelineChart" class="chart-host"></div>
+        </div>
+
+        <div class="card">
+          <div class="section-head">
+            <h3>Detailed Metrics Comparison</h3>
+            <span class="muted">Compile time is measured separately from execution iterations</span>
+          </div>
+          <div class="table-wrap">
+            <table id="metricsTable">
+              <thead>
+                <tr>
+                  <th>Target</th>
+                  <th>Mode</th>
+                  <th class="num">Compile</th>
+                  <th class="num">Min</th>
+                  <th class="num">Median</th>
+                  <th class="num">Mean</th>
+                  <th class="num">P95</th>
+                  <th class="num">StdDev</th>
+                  <th class="num">CPU (U+K)</th>
+                  <th class="num">Peak RSS</th>
+                  <th class="num">Page Faults</th>
+                  <th class="num">Relative</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="section-head">
+            <h3>Program Output &amp; Diagnostics</h3>
+            <div id="outputTabs" class="output-tabs"></div>
+          </div>
+          <div id="outputBody" class="output-body"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== LANGUAGES VIEW ==================== -->
+    <section id="view-languages" class="view">
+      <div class="split-layout">
+        <div class="card">
+          <div class="section-head">
+            <div>
+              <h2>Configured Languages</h2>
+              <p class="muted">Local compilers are auto-detected from PATH. Docker provides fallback containers.</p>
+            </div>
+            <div class="inline-actions">
+              <input id="langSearch" type="text" placeholder="Filter languages..." class="input-sm" />
+              <button id="rescanLangsBtn" class="btn btn-secondary">Rescan</button>
+            </div>
+          </div>
+          <div id="languagesList" class="languages-grid"></div>
+        </div>
+
+        <div class="card add-lang-card">
+          <div class="section-head">
+            <h2>Add or Edit Any Language</h2>
+          </div>
+          <p class="muted small">
+            Placeholders supported in commands: <code>{source}</code>, <code>{output}</code>, <code>{dir}</code>, <code>{classname}</code>
+          </p>
+          <form id="addLangForm" class="stack-form">
+            <div class="form-row">
+              <label>
+                <span>ID (unique)</span>
+                <input id="langId" required placeholder="e.g. nim" />
+              </label>
+              <label>
+                <span>Display Name</span>
+                <input id="langName" required placeholder="e.g. Nim" />
+              </label>
+            </div>
+            <div class="form-row">
+              <label>
+                <span>File Extension</span>
+                <input id="langExt" required placeholder="e.g. nim" />
+              </label>
+              <label>
+                <span>Accent Color</span>
+                <input id="langColor" type="color" value="#38bdf8" />
+              </label>
+            </div>
+            <label>
+              <span>Compile Command (leave blank for interpreted)</span>
+              <input id="langCompile" placeholder="e.g. nim c -d:release -o:{output} {source}" />
+            </label>
+            <label>
+              <span>Run Command</span>
+              <input id="langRun" required placeholder="e.g. {output}  or  python {source}" />
+            </label>
+            <div class="form-row">
+              <label>
+                <span>Version Check Command</span>
+                <input id="langVersion" placeholder="e.g. nim --version" />
+              </label>
+              <label>
+                <span>Docker Image (optional)</span>
+                <input id="langDocker" placeholder="e.g. nimlang/nim:latest" />
+              </label>
+            </div>
+            <label>
+              <span>Sample Code</span>
+              <textarea id="langSample" rows="6" placeholder="Starter code loaded when adding a card..."></textarea>
+            </label>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Save Language</button>
+              <button type="button" id="resetLangFormBtn" class="btn btn-ghost">Reset</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== HISTORY VIEW ==================== -->
+    <section id="view-history" class="view">
+      <div class="card">
+        <div class="section-head">
+          <div>
+            <h2>Benchmark History</h2>
+            <p class="muted">Last 30 runs saved locally in <code>polygauge_history.json</code></p>
+          </div>
+          <button id="clearHistoryBtn" class="btn btn-danger">Clear History</button>
+        </div>
+        <div id="historyList" class="history-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

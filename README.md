@@ -6,7 +6,7 @@
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#why-rust-with-zero-dependencies)
 [![Languages](https://img.shields.io/badge/languages-22%2B%20%28extensible%29-38bdf8.svg)](#supported-languages)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Rust 2021](https://img.shields.io/badge/rust-2021-orange.svg)](Cargo.toml)
+[![Rust 2024](https://img.shields.io/badge/rust-2024-orange.svg)](Cargo.toml)
 
 Run **any programming language** side-by-side—locally on bare metal or inside isolated Docker containers—and inspect exact execution times, peak memory footprint, CPU cycles, page faults, startup overhead vs. net compute, and live RSS-over-time curves in a single self-contained native binary.
 
@@ -46,7 +46,7 @@ Measured on Windows 11 (`x86_64`, 16 threads, 1 warmup + 5 measured runs):
 
 ## Quick Start
 
-### Option A: Build from Source (Rust 1.70+, offline-capable)
+### Option A: Build from Source (Rust 1.85+, offline-capable)
 ```bash
 git clone https://github.com/sharathkumargr7/polygauge.git
 cd polygauge

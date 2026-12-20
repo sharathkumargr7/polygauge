@@ -1,7 +1,8 @@
 [package]
 name = "polygauge"
 version = "0.2.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.85"
 license = "Apache-2.0"
 description = "Zero-dependency polyglot performance & OS memory benchmarking studio (CLI + Web UI)"
 keywords = ["benchmark", "profiler", "memory", "polyglot", "performance"]

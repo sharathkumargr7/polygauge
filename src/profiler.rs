@@ -209,7 +209,7 @@ mod win_ffi {
     }
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         pub fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
         pub fn GetProcessTimes(
             h_process: *mut c_void,
@@ -572,7 +572,7 @@ mod unix_ffi {
     #[cfg(target_os = "linux")]
     pub const RLIMIT_AS: i32 = 9;
 
-    extern "C" {
+    unsafe extern "C" {
         pub fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut Rusage) -> i32;
         pub fn kill(pid: i32, sig: i32) -> i32;
         #[cfg(target_os = "linux")]

@@ -1,4 +1,5 @@
 use crate::config;
+use crate::json;
 use crate::runner::{
     self, BenchmarkOptions, BenchmarkTarget, SuiteResult, TargetResult,
 };
@@ -24,6 +25,9 @@ OPTIONS (for `run` and `suite`):
   --lang <ID>            Override language ID for all input files
   --docker               Execute targets inside Docker containers
   --stdin <FILE>         Feed contents of <FILE> into stdin of each run
+  --max-memory <MB>      Hard memory limit in megabytes per run (Job Object / RLIMIT / Docker)
+  --calibrate            Measure runtime startup overhead vs. net algorithm compute time
+  --no-verify            Disable automatic cross-language stdout verification
   --export <FORMAT>      Export report as: json, csv, or md
   --out <FILE>           Write exported report to <FILE> instead of stdout
 
@@ -89,6 +93,9 @@ struct CliRunFlags {
     timeout_ms: u64,
     use_docker: bool,
     stdin_file: Option<String>,
+    max_memory_mb: Option<u64>,
+    calibrate: bool,
+    verify_output: bool,
     export_fmt: Option<String>,
     out_file: Option<String>,
 }
@@ -102,6 +109,9 @@ fn parse_run_flags(args: &[String]) -> Result<CliRunFlags, String> {
         timeout_ms: 30_000,
         use_docker: false,
         stdin_file: None,
+        max_memory_mb: None,
+        calibrate: false,
+        verify_output: true,
         export_fmt: None,
         out_file: None,
     };
@@ -131,6 +141,20 @@ fn parse_run_flags(args: &[String]) -> Result<CliRunFlags, String> {
             }
             "--docker" => {
                 flags.use_docker = true;
+            }
+            "--max-memory" | "-m" => {
+                i += 1;
+                let v = args.get(i).ok_or("--max-memory requires megabytes")?;
+                let mb: u64 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid --max-memory '{}'", v))?;
+                flags.max_memory_mb = Some(mb);
+            }
+            "--calibrate" => {
+                flags.calibrate = true;
+            }
+            "--no-verify" => {
+                flags.verify_output = false;
             }
             "--stdin" => {
                 i += 1;
@@ -191,9 +215,18 @@ pub fn cmd_suite(args: &[String]) -> i32 {
         return 1;
     }
 
-    let dir_path = Path::new(&flags.files[0]);
+    let input_owned = flags.files[0].clone();
+    let input_path = Path::new(&input_owned);
+    if input_path.is_file() && input_path.extension().and_then(|e| e.to_str()) == Some("json") {
+        return execute_suite_json(input_path, flags);
+    }
+
+    let dir_path = input_path;
     if !dir_path.is_dir() {
-        eprintln!("Error: '{}' is not a directory", dir_path.display());
+        eprintln!(
+            "Error: '{}' is neither a directory nor a .polygauge.json suite file",
+            dir_path.display()
+        );
         return 1;
     }
 
@@ -295,6 +328,9 @@ fn execute_files(flags: CliRunFlags) -> i32 {
         timeout_ms: flags.timeout_ms,
         stdin_data,
         sample_interval_ms: 5,
+        max_memory_bytes: flags.max_memory_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
+        verify_output: flags.verify_output,
+        calibrate_startup: flags.calibrate,
     };
 
     println!(
@@ -303,6 +339,135 @@ fn execute_files(flags: CliRunFlags) -> i32 {
         opts.warmup_runs,
         opts.measured_runs,
         if flags.use_docker { "docker" } else { "local" }
+    );
+
+    let suite = runner::run_suite(&targets, &langs, &opts);
+    print_suite_table(&suite);
+
+    if let Some(fmt) = flags.export_fmt {
+        let content = match fmt.as_str() {
+            "json" => suite.to_json().to_json_pretty(),
+            "csv" => render_csv(&suite),
+            "md" | "markdown" => render_markdown(&suite),
+            other => {
+                eprintln!("Unknown export format '{}'. Use json, csv, or md.", other);
+                return 1;
+            }
+        };
+        if let Some(out_path) = flags.out_file {
+            if let Err(e) = fs::write(&out_path, content) {
+                eprintln!("Failed to write '{}': {}", out_path, e);
+                return 1;
+            }
+            println!("\nExported {} report to {}", fmt, out_path);
+        } else {
+            println!("\n--- EXPORT ({}) ---\n{}", fmt.to_uppercase(), content);
+        }
+    }
+
+    if suite.results.iter().all(|r| r.success) {
+        0
+    } else {
+        1
+    }
+}
+
+fn execute_suite_json(path: &Path, flags: CliRunFlags) -> i32 {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error reading suite '{}': {}", path.display(), e);
+            return 1;
+        }
+    };
+    let parsed = match json::parse(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Invalid suite JSON '{}': {}", path.display(), e);
+            return 1;
+        }
+    };
+    let targets_arr = match parsed.get("targets").and_then(|v| v.as_array()) {
+        Some(a) if !a.is_empty() => a,
+        _ => {
+            eprintln!("Suite JSON must contain a non-empty 'targets' array");
+            return 1;
+        }
+    };
+
+    let mut targets = Vec::with_capacity(targets_arr.len());
+    for item in targets_arr {
+        let Some(lang_id) = item.get("lang_id").and_then(|v| v.as_str()) else {
+            eprintln!("Each target in suite JSON requires 'lang_id'");
+            return 1;
+        };
+        let label = item
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let code = item
+            .get("code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let use_docker = flags.use_docker
+            || item
+                .get("use_docker")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        targets.push(BenchmarkTarget {
+            lang_id: lang_id.to_string(),
+            label,
+            code,
+            use_docker,
+            extra_args: Vec::new(),
+        });
+    }
+
+    let langs = config::load_languages(&config::languages_file_path());
+    let opts = BenchmarkOptions {
+        warmup_runs: parsed
+            .get("warmup_runs")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(flags.warmup),
+        measured_runs: parsed
+            .get("measured_runs")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(flags.runs)
+            .max(1),
+        timeout_ms: parsed
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(flags.timeout_ms),
+        stdin_data: parsed
+            .get("stdin_data")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        sample_interval_ms: 5,
+        max_memory_bytes: flags
+            .max_memory_mb
+            .or_else(|| parsed.get("max_memory_mb").and_then(|v| v.as_u64()))
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb.saturating_mul(1024 * 1024)),
+        verify_output: parsed
+            .get("verify_output")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(flags.verify_output),
+        calibrate_startup: flags.calibrate
+            || parsed
+                .get("calibrate_startup")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+    };
+
+    println!(
+        "Running suite '{}' ({} target(s)) | warmup={} | runs={}\n",
+        path.display(),
+        targets.len(),
+        opts.warmup_runs,
+        opts.measured_runs
     );
 
     let suite = runner::run_suite(&targets, &langs, &opts);
@@ -351,10 +516,10 @@ fn print_suite_table(suite: &SuiteResult) {
     let best_ms = fastest_median(&suite.results);
 
     println!(
-        "{:<22} {:<7} {:<10} {:<11} {:<11} {:<11} {:<11} {:<10} RELATIVE",
-        "TARGET", "MODE", "COMPILE", "MIN", "MEDIAN", "MEAN", "PEAK RSS", "CPU"
+        "{:<22} {:<7} {:<10} {:<11} {:<11} {:<11} {:<11} {:<10} {:<10} RELATIVE",
+        "TARGET", "MODE", "COMPILE", "MIN", "MEDIAN", "MEAN", "PEAK RSS", "CYCLES", "OUTPUT"
     );
-    println!("{}", "-".repeat(108));
+    println!("{}", "-".repeat(120));
 
     for r in &suite.results {
         if let Some(ref st) = r.stats {
@@ -373,10 +538,14 @@ fn print_suite_table(suite: &SuiteResult) {
                 }
                 _ => "-".to_string(),
             };
-            let total_cpu = st.mean_user_cpu_ms + st.mean_kernel_cpu_ms;
+            let out_str = match r.output_verified {
+                Some(true) => "MATCH",
+                Some(false) => "MISMATCH!",
+                None => "-",
+            };
             let label_short: String = r.label.chars().take(21).collect();
             println!(
-                "{:<22} {:<7} {:<10} {:<11} {:<11} {:<11} {:<11} {:<10} {}",
+                "{:<22} {:<7} {:<10} {:<11} {:<11} {:<11} {:<11} {:<10} {:<10} {}",
                 label_short,
                 r.mode,
                 compile_str,
@@ -384,9 +553,18 @@ fn print_suite_table(suite: &SuiteResult) {
                 runner::format_duration_ms(st.median_ms),
                 runner::format_duration_ms(st.mean_ms),
                 runner::format_bytes(st.peak_rss_bytes),
-                runner::format_duration_ms(total_cpu),
+                runner::format_cycles(st.mean_cpu_cycles),
+                out_str,
                 rel_str
             );
+            if let (Some(boot), Some(net)) = (st.startup_overhead_ms, st.net_compute_ms) {
+                println!(
+                    "  -> calibrated: startup={}  net_compute={}  outliers={}",
+                    runner::format_duration_ms(boot),
+                    runner::format_duration_ms(net),
+                    st.outlier_count
+                );
+            }
         } else {
             let label_short: String = r.label.chars().take(21).collect();
             println!(
@@ -394,6 +572,18 @@ fn print_suite_table(suite: &SuiteResult) {
                 label_short,
                 r.mode,
                 r.error.as_deref().unwrap_or("Unknown error")
+            );
+        }
+    }
+
+    if let Some(ref ov) = suite.output_verification {
+        if ov.all_match {
+            println!("\nOutput Verification: ALL MATCH (baseline: {})", ov.baseline_label);
+        } else {
+            println!(
+                "\nOutput Verification: MISMATCH DETECTED! Baseline '{}' differs from: {}",
+                ov.baseline_label,
+                ov.mismatched_labels.join(", ")
             );
         }
     }
@@ -484,8 +674,23 @@ mod tests {
     #[test]
     fn parse_run_flags_valid() {
         let args: Vec<String> = vec![
-            "a.rs", "b.py", "--runs", "10", "--warmup", "2", "--timeout", "5000", "--docker",
-            "--export", "md", "--out", "report.md",
+            "a.rs",
+            "b.py",
+            "--runs",
+            "10",
+            "--warmup",
+            "2",
+            "--timeout",
+            "5000",
+            "--max-memory",
+            "256",
+            "--calibrate",
+            "--no-verify",
+            "--docker",
+            "--export",
+            "md",
+            "--out",
+            "report.md",
         ]
         .into_iter()
         .map(String::from)
@@ -496,6 +701,9 @@ mod tests {
         assert_eq!(flags.runs, 10);
         assert_eq!(flags.warmup, 2);
         assert_eq!(flags.timeout_ms, 5000);
+        assert_eq!(flags.max_memory_mb, Some(256));
+        assert!(flags.calibrate);
+        assert!(!flags.verify_output);
         assert!(flags.use_docker);
         assert_eq!(flags.export_fmt.as_deref(), Some("md"));
         assert_eq!(flags.out_file.as_deref(), Some("report.md"));

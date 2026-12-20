@@ -64,7 +64,22 @@
             <span>Timeout (s)</span>
             <input id="timeoutInput" type="number" min="1" max="300" value="30" class="input-xs" />
           </label>
+          <label class="field-inline" title="Hard memory cap enforced via Win32 Job Object / Linux RLIMIT / Docker --memory">
+            <span>Max MB</span>
+            <input id="maxMemInput" type="number" min="16" max="65536" placeholder="Off" class="input-xs" />
+          </label>
+          <label class="check-inline" title="Verify all languages produce identical stdout">
+            <input id="verifyOutputInput" type="checkbox" checked />
+            <span>Verify Output</span>
+          </label>
+          <label class="check-inline" title="Measure empty-program baseline to separate runtime boot from algorithm compute">
+            <input id="calibrateInput" type="checkbox" />
+            <span>Calibrate Startup</span>
+          </label>
           <button id="toggleStdinBtn" class="btn btn-ghost">Stdin</button>
+          <button id="saveSuiteBtn" class="btn btn-ghost" title="Export current Arena cards as a shareable .polygauge.json suite">Save Suite</button>
+          <button id="loadSuiteBtn" class="btn btn-ghost" title="Import a .polygauge.json suite file">Load Suite</button>
+          <input id="loadSuiteFileInput" type="file" accept=".json" hidden />
           <button id="runBenchmarkBtn" class="btn btn-primary">
             <span class="btn-spinner" id="runSpinner" hidden></span>
             <span id="runBtnLabel">Run Benchmark</span>
@@ -96,13 +111,15 @@
           </div>
         </div>
 
+        <div id="verifyBanner" class="verify-banner" hidden></div>
+
         <div id="summaryCards" class="summary-cards"></div>
 
         <div class="charts-grid">
           <div class="card chart-card">
             <div class="section-head">
-              <h3>Execution Time (Median + Min/Max Range)</h3>
-              <span class="muted">Lower is faster</span>
+              <h3>Execution Time (Median, Min/Max &amp; Run Distribution)</h3>
+              <span class="muted">Hover bars/dots &middot; amber dots = IQR outliers</span>
             </div>
             <div id="timeChart" class="chart-host"></div>
           </div>
@@ -119,7 +136,7 @@
         <div class="card chart-card">
           <div class="section-head">
             <h3>Memory Footprint Over Time</h3>
-            <span class="muted">Sampled OS working set (RSS) during median run</span>
+            <span class="muted">Hover curve to inspect RSS (MB) at any timestamp</span>
           </div>
           <div id="timelineChart" class="chart-host"></div>
         </div>
@@ -138,12 +155,13 @@
                   <th class="num">Compile</th>
                   <th class="num">Min</th>
                   <th class="num">Median</th>
-                  <th class="num">Mean</th>
+                  <th class="num">Net Compute</th>
                   <th class="num">P95</th>
                   <th class="num">StdDev</th>
-                  <th class="num">CPU (U+K)</th>
+                  <th class="num">CPU Cycles</th>
                   <th class="num">Peak RSS</th>
                   <th class="num">Page Faults</th>
+                  <th class="num">Output</th>
                   <th class="num">Relative</th>
                 </tr>
               </thead>
@@ -253,6 +271,7 @@
     </section>
   </main>
 
+  <div id="chartTooltip" class="chart-tooltip" hidden></div>
   <div id="toast" class="toast" hidden></div>
   <script src="/app.js"></script>
 </body>

@@ -404,6 +404,19 @@ fn handle_benchmark(stream: &mut TcpStream, body: &str, state: &Arc<AppState>) {
             .and_then(|v| v.as_u64())
             .unwrap_or(5)
             .clamp(2, 100),
+        max_memory_bytes: parsed
+            .get("max_memory_mb")
+            .and_then(|v| v.as_u64())
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb.clamp(16, 65_536).saturating_mul(1024 * 1024)),
+        verify_output: parsed
+            .get("verify_output")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        calibrate_startup: parsed
+            .get("calibrate_startup")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
     };
 
     let langs_snapshot = {

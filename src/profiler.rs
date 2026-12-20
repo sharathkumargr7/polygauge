@@ -31,11 +31,15 @@ pub struct RunMeasurement {
     pub os_wall_time_ns: Option<u64>,
     pub user_cpu_ns: u64,
     pub kernel_cpu_ns: u64,
+    pub cpu_cycles: u64,
     pub peak_rss_bytes: u64,
     pub peak_commit_bytes: u64,
+    pub peak_job_memory_bytes: u64,
     pub page_faults: u64,
     pub exit_code: i32,
     pub timed_out: bool,
+    pub oom_killed: bool,
+    pub is_outlier: bool,
     pub stdout: String,
     pub stderr: String,
     pub memory_timeline: Vec<MemorySample>,
@@ -71,12 +75,20 @@ impl RunMeasurement {
             JsonValue::from_f64((self.user_cpu_ns + self.kernel_cpu_ns) as f64 / 1_000_000.0),
         );
         map.insert(
+            "cpu_cycles".to_string(),
+            JsonValue::from_u64(self.cpu_cycles),
+        );
+        map.insert(
             "peak_rss_bytes".to_string(),
             JsonValue::from_u64(self.peak_rss_bytes),
         );
         map.insert(
             "peak_commit_bytes".to_string(),
             JsonValue::from_u64(self.peak_commit_bytes),
+        );
+        map.insert(
+            "peak_job_memory_bytes".to_string(),
+            JsonValue::from_u64(self.peak_job_memory_bytes),
         );
         map.insert(
             "page_faults".to_string(),
@@ -87,6 +99,8 @@ impl RunMeasurement {
             JsonValue::from_i64(self.exit_code as i64),
         );
         map.insert("timed_out".to_string(), JsonValue::Bool(self.timed_out));
+        map.insert("oom_killed".to_string(), JsonValue::Bool(self.oom_killed));
+        map.insert("is_outlier".to_string(), JsonValue::Bool(self.is_outlier));
         JsonValue::Object(map)
     }
 }
@@ -123,8 +137,12 @@ fn read_capped<R: Read>(mut reader: R) -> String {
 #[cfg(windows)]
 mod win_ffi {
     use std::ffi::c_void;
+    use std::ptr;
 
     pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    pub const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: u32 = 9;
+    pub const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
+    pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
@@ -154,6 +172,42 @@ mod win_ffi {
         pub peak_pagefile_usage: usize,
     }
 
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct JobObjectBasicLimitInformation {
+        pub per_process_user_time_limit: i64,
+        pub per_job_user_time_limit: i64,
+        pub limit_flags: u32,
+        pub minimum_working_set_size: usize,
+        pub maximum_working_set_size: usize,
+        pub active_process_limit: u32,
+        pub affinity: usize,
+        pub priority_class: u32,
+        pub scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct IoCounters {
+        pub read_operation_count: u64,
+        pub write_operation_count: u64,
+        pub other_operation_count: u64,
+        pub read_transfer_count: u64,
+        pub write_transfer_count: u64,
+        pub other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct JobObjectExtendedLimitInformation {
+        pub basic_limit_information: JobObjectBasicLimitInformation,
+        pub io_info: IoCounters,
+        pub process_memory_limit: usize,
+        pub job_memory_limit: usize,
+        pub peak_process_memory_used: usize,
+        pub peak_job_memory_used: usize,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         pub fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
@@ -164,11 +218,99 @@ mod win_ffi {
             lp_kernel_time: *mut FileTime,
             lp_user_time: *mut FileTime,
         ) -> i32;
+        pub fn QueryProcessCycleTime(h_process: *mut c_void, cycle_time: *mut u64) -> i32;
         pub fn K32GetProcessMemoryInfo(
             process: *mut c_void,
             ppsmem_counters: *mut ProcessMemoryCounters,
             cb: u32,
         ) -> i32;
+        pub fn CreateJobObjectW(
+            lp_job_attributes: *mut c_void,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        pub fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        pub fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_info_class: u32,
+            lp_job_object_info: *mut c_void,
+            cb_job_object_info_length: u32,
+        ) -> i32;
+        pub fn QueryInformationJobObject(
+            h_job: *mut c_void,
+            job_object_info_class: u32,
+            lp_job_object_info: *mut c_void,
+            cb_job_object_info_length: u32,
+            lp_return_length: *mut u32,
+        ) -> i32;
+        pub fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub struct JobHandle {
+        raw: *mut c_void,
+    }
+
+    impl JobHandle {
+        pub fn create(max_memory_bytes: Option<u64>) -> Option<Self> {
+            let raw = unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) };
+            if raw.is_null() {
+                return None;
+            }
+            let job = Self { raw };
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if let Some(limit) = max_memory_bytes {
+                if limit > 0 {
+                    info.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                    info.job_memory_limit = limit as usize;
+                }
+            }
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job.raw,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
+                    (&mut info as *mut JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                // Keep job alive even if limit flags weren't accepted by a nested job policy
+                return Some(job);
+            }
+            Some(job)
+        }
+
+        pub fn assign(&self, process_handle: *mut c_void) -> bool {
+            unsafe { AssignProcessToJobObject(self.raw, process_handle) != 0 }
+        }
+
+        pub fn query_peak_memory(&self) -> Option<u64> {
+            let mut info = JobObjectExtendedLimitInformation::default();
+            let mut ret_len: u32 = 0;
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.raw,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
+                    (&mut info as *mut JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    &mut ret_len,
+                )
+            };
+            if ok != 0 {
+                Some(info.peak_job_memory_used as u64)
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Drop for JobHandle {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe {
+                    CloseHandle(self.raw);
+                }
+            }
+        }
     }
 
     pub fn query_memory(handle: *mut c_void) -> Option<ProcessMemoryCounters> {
@@ -207,6 +349,16 @@ mod win_ffi {
             None
         }
     }
+
+    pub fn query_cycles(handle: *mut c_void) -> u64 {
+        let mut cycles: u64 = 0;
+        let ok = unsafe { QueryProcessCycleTime(handle, &mut cycles) };
+        if ok != 0 {
+            cycles
+        } else {
+            0
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -217,9 +369,12 @@ pub fn execute_profiled(
     stdin_data: &str,
     timeout_ms: u64,
     sample_interval_ms: u64,
+    max_memory_bytes: Option<u64>,
 ) -> Result<RunMeasurement, String> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
+
+    let job = win_ffi::JobHandle::create(max_memory_bytes);
 
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -237,6 +392,9 @@ pub fn execute_profiled(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn '{}': {}", program, e))?;
+
+    let raw_handle = child.as_raw_handle();
+    let job_assigned = job.as_ref().is_some_and(|j| j.assign(raw_handle));
 
     let stdin_handle = if !stdin_data.is_empty() {
         let data = stdin_data.as_bytes().to_vec();
@@ -258,7 +416,6 @@ pub fn execute_profiled(
         .take()
         .map(|err| thread::spawn(move || read_capped(err)));
 
-    let raw_handle = child.as_raw_handle();
     let handle_addr = raw_handle as usize;
     let done = Arc::new(AtomicBool::new(false));
     let done_clone = Arc::clone(&done);
@@ -298,6 +455,12 @@ pub fn execute_profiled(
 
     let pmc = win_ffi::query_memory(child.as_raw_handle());
     let times = win_ffi::query_times(child.as_raw_handle());
+    let cpu_cycles = win_ffi::query_cycles(child.as_raw_handle());
+    let peak_job_memory_bytes = if job_assigned {
+        job.as_ref().and_then(|j| j.query_peak_memory()).unwrap_or(0)
+    } else {
+        0
+    };
 
     if let Some(h) = stdin_handle {
         let _ = h.join();
@@ -316,6 +479,17 @@ pub fn execute_profiled(
             m.page_fault_count as u64,
         ),
         None => (0, 0, 0),
+    };
+
+    let effective_job_mem = peak_job_memory_bytes.max(peak_commit_bytes);
+    let exit_code = status.code().unwrap_or(-1);
+    let oom_killed = match max_memory_bytes {
+        Some(limit) if limit > 0 && exit_code != 0 => {
+            effective_job_mem >= (limit.saturating_mul(90) / 100)
+                || stderr.to_lowercase().contains("memory")
+                || stderr.to_lowercase().contains("alloc")
+        }
+        _ => false,
     };
 
     if timeline.is_empty() && peak_rss_bytes > 0 {
@@ -339,11 +513,15 @@ pub fn execute_profiled(
         os_wall_time_ns,
         user_cpu_ns,
         kernel_cpu_ns,
+        cpu_cycles,
         peak_rss_bytes,
         peak_commit_bytes,
+        peak_job_memory_bytes: effective_job_mem,
         page_faults,
-        exit_code: status.code().unwrap_or(-1),
+        exit_code,
         timed_out,
+        oom_killed,
+        is_outlier: false,
         stdout,
         stderr,
         memory_timeline: timeline,
@@ -383,9 +561,22 @@ mod unix_ffi {
         pub ru_nivcsw: isize,
     }
 
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Rlimit {
+        pub rlim_cur: u64,
+        pub rlim_max: u64,
+    }
+
+    #[cfg(target_os = "linux")]
+    pub const RLIMIT_AS: i32 = 9;
+
     extern "C" {
         pub fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut Rusage) -> i32;
         pub fn kill(pid: i32, sig: i32) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
     }
 
     pub fn read_proc_rss(pid: u32) -> Option<u64> {
@@ -409,6 +600,7 @@ pub fn execute_profiled(
     stdin_data: &str,
     timeout_ms: u64,
     sample_interval_ms: u64,
+    max_memory_bytes: Option<u64>,
 ) -> Result<RunMeasurement, String> {
     use std::sync::{Condvar, Mutex};
 
@@ -417,6 +609,23 @@ pub fn execute_profiled(
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    #[cfg(target_os = "linux")]
+    if let Some(limit) = max_memory_bytes {
+        if limit > 0 {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(move || {
+                    let rl = unix_ffi::Rlimit {
+                        rlim_cur: limit,
+                        rlim_max: limit,
+                    };
+                    unix_ffi::setrlimit(unix_ffi::RLIMIT_AS, &rl);
+                    Ok(())
+                });
+            }
+        }
+    }
 
     if stdin_data.is_empty() {
         cmd.stdin(Stdio::null());
@@ -535,6 +744,15 @@ pub fn execute_profiled(
         0
     };
 
+    let oom_killed = match max_memory_bytes {
+        Some(limit) if limit > 0 && exit_code != 0 => {
+            exit_code == -9
+                || peak_rss_bytes >= (limit.saturating_mul(90) / 100)
+                || stderr.to_lowercase().contains("memory")
+        }
+        _ => false,
+    };
+
     if timeline.is_empty() && peak_rss_bytes > 0 {
         timeline.push(MemorySample {
             time_ms: 0.0,
@@ -557,13 +775,35 @@ pub fn execute_profiled(
         os_wall_time_ns: None,
         user_cpu_ns,
         kernel_cpu_ns,
+        cpu_cycles: 0,
         peak_rss_bytes,
         peak_commit_bytes: peak_rss_bytes,
+        peak_job_memory_bytes: peak_rss_bytes,
         page_faults,
         exit_code,
         timed_out,
+        oom_killed,
+        is_outlier: false,
         stdout,
         stderr,
         memory_timeline: timeline,
     })
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win_ffi::*;
+
+    #[test]
+    fn win32_job_struct_layout_and_creation() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            std::mem::size_of::<JobObjectExtendedLimitInformation>(),
+            144
+        );
+        let job = JobHandle::create(Some(512 * 1024 * 1024));
+        assert!(job.is_some(), "CreateJobObjectW should succeed");
+        let peak = job.unwrap().query_peak_memory();
+        assert!(peak.is_some(), "QueryInformationJobObject should succeed");
+    }
 }

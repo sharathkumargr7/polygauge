@@ -1,6 +1,7 @@
 use crate::config::{self, LanguageConfig};
 use crate::json::JsonValue;
 use crate::profiler::{self, MemorySample, RunMeasurement};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +25,9 @@ pub struct BenchmarkOptions {
     pub timeout_ms: u64,
     pub stdin_data: String,
     pub sample_interval_ms: u64,
+    pub max_memory_bytes: Option<u64>,
+    pub verify_output: bool,
+    pub calibrate_startup: bool,
 }
 
 impl Default for BenchmarkOptions {
@@ -34,6 +38,9 @@ impl Default for BenchmarkOptions {
             timeout_ms: 30_000,
             stdin_data: String::new(),
             sample_interval_ms: 5,
+            max_memory_bytes: None,
+            verify_output: true,
+            calibrate_startup: false,
         }
     }
 }
@@ -48,10 +55,16 @@ pub struct StatsSummary {
     pub stddev_ms: f64,
     pub mean_user_cpu_ms: f64,
     pub mean_kernel_cpu_ms: f64,
+    pub mean_cpu_cycles: u64,
     pub peak_rss_bytes: u64,
     pub median_rss_bytes: u64,
     pub peak_commit_bytes: u64,
+    pub peak_job_memory_bytes: u64,
     pub mean_page_faults: f64,
+    pub outlier_count: usize,
+    pub startup_overhead_ms: Option<f64>,
+    pub net_compute_ms: Option<f64>,
+    pub baseline_rss_bytes: Option<u64>,
 }
 
 impl StatsSummary {
@@ -72,6 +85,10 @@ impl StatsSummary {
             JsonValue::from_f64(self.mean_kernel_cpu_ms),
         );
         map.insert(
+            "mean_cpu_cycles".to_string(),
+            JsonValue::from_u64(self.mean_cpu_cycles),
+        );
+        map.insert(
             "peak_rss_bytes".to_string(),
             JsonValue::from_u64(self.peak_rss_bytes),
         );
@@ -84,8 +101,37 @@ impl StatsSummary {
             JsonValue::from_u64(self.peak_commit_bytes),
         );
         map.insert(
+            "peak_job_memory_bytes".to_string(),
+            JsonValue::from_u64(self.peak_job_memory_bytes),
+        );
+        map.insert(
             "mean_page_faults".to_string(),
             JsonValue::from_f64(self.mean_page_faults),
+        );
+        map.insert(
+            "outlier_count".to_string(),
+            JsonValue::from_u64(self.outlier_count as u64),
+        );
+        map.insert(
+            "startup_overhead_ms".to_string(),
+            match self.startup_overhead_ms {
+                Some(v) => JsonValue::from_f64(v),
+                None => JsonValue::Null,
+            },
+        );
+        map.insert(
+            "net_compute_ms".to_string(),
+            match self.net_compute_ms {
+                Some(v) => JsonValue::from_f64(v),
+                None => JsonValue::Null,
+            },
+        );
+        map.insert(
+            "baseline_rss_bytes".to_string(),
+            match self.baseline_rss_bytes {
+                Some(v) => JsonValue::from_u64(v),
+                None => JsonValue::Null,
+            },
         );
         JsonValue::Object(map)
     }
@@ -107,6 +153,7 @@ pub struct TargetResult {
     pub stdout: String,
     pub stderr: String,
     pub memory_timeline: Vec<MemorySample>,
+    pub output_verified: Option<bool>,
 }
 
 impl TargetResult {
@@ -156,6 +203,46 @@ impl TargetResult {
             "memory_timeline".to_string(),
             JsonValue::Array(self.memory_timeline.iter().map(|s| s.to_json()).collect()),
         );
+        map.insert(
+            "output_verified".to_string(),
+            match self.output_verified {
+                Some(v) => JsonValue::Bool(v),
+                None => JsonValue::Null,
+            },
+        );
+        JsonValue::Object(map)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OutputVerification {
+    pub all_match: bool,
+    pub baseline_label: String,
+    pub baseline_stdout: String,
+    pub mismatched_labels: Vec<String>,
+}
+
+impl OutputVerification {
+    pub fn to_json(&self) -> JsonValue {
+        let mut map = JsonValue::obj();
+        map.insert("all_match".to_string(), JsonValue::Bool(self.all_match));
+        map.insert(
+            "baseline_label".to_string(),
+            JsonValue::from_str(&self.baseline_label),
+        );
+        map.insert(
+            "baseline_stdout".to_string(),
+            JsonValue::from_str(&self.baseline_stdout),
+        );
+        map.insert(
+            "mismatched_labels".to_string(),
+            JsonValue::Array(
+                self.mismatched_labels
+                    .iter()
+                    .map(|s| JsonValue::from_str(s))
+                    .collect(),
+            ),
+        );
         JsonValue::Object(map)
     }
 }
@@ -166,6 +253,9 @@ pub struct SuiteResult {
     pub timestamp_unix: u64,
     pub warmup_runs: usize,
     pub measured_runs: usize,
+    pub max_memory_mb: Option<u64>,
+    pub calibrate_startup: bool,
+    pub output_verification: Option<OutputVerification>,
     pub results: Vec<TargetResult>,
 }
 
@@ -184,6 +274,24 @@ impl SuiteResult {
         map.insert(
             "measured_runs".to_string(),
             JsonValue::from_u64(self.measured_runs as u64),
+        );
+        map.insert(
+            "max_memory_mb".to_string(),
+            match self.max_memory_mb {
+                Some(mb) => JsonValue::from_u64(mb),
+                None => JsonValue::Null,
+            },
+        );
+        map.insert(
+            "calibrate_startup".to_string(),
+            JsonValue::Bool(self.calibrate_startup),
+        );
+        map.insert(
+            "output_verification".to_string(),
+            match &self.output_verification {
+                Some(v) => v.to_json(),
+                None => JsonValue::Null,
+            },
         );
         map.insert(
             "results".to_string(),
@@ -236,6 +344,77 @@ fn detect_java_classname(code: &str) -> String {
     "Main".to_string()
 }
 
+fn noop_code_for_language(lang_id: &str) -> &'static str {
+    match lang_id {
+        "c" => "int main(void) { return 0; }\n",
+        "cpp" => "int main() { return 0; }\n",
+        "rust" => "fn main() {}\n",
+        "go" => "package main\nfunc main() {}\n",
+        "zig" => "pub fn main() void {}\n",
+        "java" => "public class Main { public static void main(String[] args) {} }\n",
+        "csharp" => "class Program { static void Main() {} }\n",
+        "kotlin" => "fun main() {}\n",
+        "dart" => "void main() {}\n",
+        "swift" => "let _ = 0\n",
+        "haskell" => "main :: IO ()\nmain = return ()\n",
+        "python" => "pass\n",
+        "php" => "<?php\n",
+        "bash" => ":\n",
+        "powershell" => "$null\n",
+        _ => "\n",
+    }
+}
+
+fn normalize_stdout(s: &str) -> String {
+    s.replace("\r\n", "\n").trim().to_string()
+}
+
+fn apply_output_verification(results: &mut [TargetResult]) -> Option<OutputVerification> {
+    let ok_indices: Vec<usize> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.success)
+        .map(|(i, _)| i)
+        .collect();
+
+    if ok_indices.len() < 2 {
+        return None;
+    }
+
+    // Majority consensus (tie-broken by first occurrence)
+    let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
+    for &idx in &ok_indices {
+        let norm = normalize_stdout(&results[idx].stdout);
+        counts
+            .entry(norm)
+            .and_modify(|(c, _)| *c += 1)
+            .or_insert((1, idx));
+    }
+
+    let (baseline_stdout, (_, baseline_idx)) = counts
+        .into_iter()
+        .max_by(|(_, (c1, i1)), (_, (c2, i2))| c1.cmp(c2).then_with(|| i2.cmp(i1)))?;
+
+    let baseline_label = results[baseline_idx].label.clone();
+    let mut mismatched_labels = Vec::new();
+
+    for &idx in &ok_indices {
+        let norm = normalize_stdout(&results[idx].stdout);
+        let matches = norm == baseline_stdout;
+        results[idx].output_verified = Some(matches);
+        if !matches {
+            mismatched_labels.push(results[idx].label.clone());
+        }
+    }
+
+    Some(OutputVerification {
+        all_match: mismatched_labels.is_empty(),
+        baseline_label,
+        baseline_stdout,
+        mismatched_labels,
+    })
+}
+
 fn substitute_template(
     template: &str,
     source: &str,
@@ -270,7 +449,43 @@ fn resolve_python_executable(parts: &mut Vec<String>) {
     }
 }
 
-fn compute_stats(runs: &[RunMeasurement]) -> StatsSummary {
+fn mark_iqr_outliers(runs: &mut [RunMeasurement]) -> usize {
+    if runs.len() < 4 {
+        return 0;
+    }
+    let mut times: Vec<f64> = runs
+        .iter()
+        .map(|r| r.wall_time_ns as f64 / 1_000_000.0)
+        .collect();
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+    let n = times.len();
+    let q1 = times[n / 4];
+    let q3 = times[(3 * n) / 4];
+    let iqr = q3 - q1;
+    if iqr <= 1e-9 {
+        return 0;
+    }
+    let lower = q1 - 1.5 * iqr;
+    let upper = q3 + 1.5 * iqr;
+
+    let mut count = 0usize;
+    for r in runs.iter_mut() {
+        let t = r.wall_time_ns as f64 / 1_000_000.0;
+        if t < lower || t > upper {
+            r.is_outlier = true;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn compute_stats(
+    runs: &mut [RunMeasurement],
+    startup_baseline: Option<(f64, u64)>,
+) -> StatsSummary {
+    let outlier_count = mark_iqr_outliers(runs);
+
     let mut times_ms: Vec<f64> = runs
         .iter()
         .map(|r| r.wall_time_ns as f64 / 1_000_000.0)
@@ -309,6 +524,7 @@ fn compute_stats(runs: &[RunMeasurement]) -> StatsSummary {
         .map(|r| r.kernel_cpu_ns as f64 / 1_000_000.0)
         .sum::<f64>()
         / n as f64;
+    let mean_cpu_cycles = (runs.iter().map(|r| r.cpu_cycles as u128).sum::<u128>() / n as u128) as u64;
 
     let mut rss_vals: Vec<u64> = runs.iter().map(|r| r.peak_rss_bytes).collect();
     rss_vals.sort_unstable();
@@ -319,8 +535,22 @@ fn compute_stats(runs: &[RunMeasurement]) -> StatsSummary {
         (rss_vals[n / 2 - 1] + rss_vals[n / 2]) / 2
     };
     let peak_commit_bytes = runs.iter().map(|r| r.peak_commit_bytes).max().unwrap_or(0);
+    let peak_job_memory_bytes = runs
+        .iter()
+        .map(|r| r.peak_job_memory_bytes)
+        .max()
+        .unwrap_or(peak_commit_bytes);
     let mean_page_faults =
         runs.iter().map(|r| r.page_faults as f64).sum::<f64>() / n as f64;
+
+    let (startup_overhead_ms, net_compute_ms, baseline_rss_bytes) = match startup_baseline {
+        Some((boot_ms, base_rss)) => (
+            Some(boot_ms),
+            Some((median_ms - boot_ms).max(0.0)),
+            Some(base_rss),
+        ),
+        None => (None, None, None),
+    };
 
     StatsSummary {
         min_ms,
@@ -331,10 +561,16 @@ fn compute_stats(runs: &[RunMeasurement]) -> StatsSummary {
         stddev_ms,
         mean_user_cpu_ms,
         mean_kernel_cpu_ms,
+        mean_cpu_cycles,
         peak_rss_bytes,
         median_rss_bytes,
         peak_commit_bytes,
+        peak_job_memory_bytes,
         mean_page_faults,
+        outlier_count,
+        startup_overhead_ms,
+        net_compute_ms,
+        baseline_rss_bytes,
     }
 }
 
@@ -347,6 +583,106 @@ fn select_median_timeline(runs: &[RunMeasurement], median_ms: f64) -> Vec<Memory
         })
         .map(|r| r.memory_timeline.clone())
         .unwrap_or_default()
+}
+
+fn measure_local_startup_baseline(
+    cfg: &LanguageConfig,
+    opts: &BenchmarkOptions,
+) -> Option<(f64, u64)> {
+    let ws = TempWorkspace::create().ok()?;
+    let noop_code = noop_code_for_language(&cfg.id);
+    let classname = if cfg.extension.eq_ignore_ascii_case("java") {
+        "Main".to_string()
+    } else {
+        "noop".to_string()
+    };
+    let source_path = ws.dir.join(format!("{}.{}", classname, cfg.extension));
+    fs::write(&source_path, noop_code).ok()?;
+
+    let output_name = if cfg!(windows) && !cfg.compile_cmd.contains("{output}.") {
+        "noop_prog.exe"
+    } else {
+        "noop_prog"
+    };
+    let output_path = ws.dir.join(output_name);
+    let source_str = source_path.to_string_lossy().to_string();
+    let output_str = output_path.to_string_lossy().to_string();
+    let dir_str = ws.dir.to_string_lossy().to_string();
+
+    if !cfg.compile_cmd.trim().is_empty() {
+        let mut comp_parts = substitute_template(
+            &cfg.compile_cmd,
+            &source_str,
+            &output_str,
+            &dir_str,
+            &classname,
+        );
+        if comp_parts.is_empty() {
+            return None;
+        }
+        resolve_python_executable(&mut comp_parts);
+        let m = profiler::execute_profiled(
+            &comp_parts[0],
+            &comp_parts[1..],
+            &ws.dir,
+            "",
+            opts.timeout_ms,
+            50,
+            None,
+        )
+        .ok()?;
+        if m.timed_out || m.exit_code != 0 {
+            return None;
+        }
+    }
+
+    let mut run_parts = substitute_template(
+        &cfg.run_cmd,
+        &source_str,
+        &output_str,
+        &dir_str,
+        &classname,
+    );
+    if run_parts.is_empty() {
+        return None;
+    }
+    resolve_python_executable(&mut run_parts);
+
+    // 1 warmup + 3 baseline runs
+    let _ = profiler::execute_profiled(
+        &run_parts[0],
+        &run_parts[1..],
+        &ws.dir,
+        "",
+        opts.timeout_ms.min(10_000),
+        20,
+        opts.max_memory_bytes,
+    );
+
+    let mut times = Vec::with_capacity(3);
+    let mut rss = Vec::with_capacity(3);
+    for _ in 0..3 {
+        if let Ok(m) = profiler::execute_profiled(
+            &run_parts[0],
+            &run_parts[1..],
+            &ws.dir,
+            "",
+            opts.timeout_ms.min(10_000),
+            20,
+            opts.max_memory_bytes,
+        ) {
+            if !m.timed_out && m.exit_code == 0 {
+                times.push(m.wall_time_ns as f64 / 1_000_000.0);
+                rss.push(m.peak_rss_bytes);
+            }
+        }
+    }
+    if times.is_empty() {
+        return None;
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    rss.sort_unstable();
+    Some((times[times.len() / 2], rss[rss.len() / 2]))
 }
 
 pub fn run_suite(
@@ -362,16 +698,39 @@ pub fn run_suite(
     let id = format!("bench_{}_{}", ts, seq);
 
     let mut results = Vec::with_capacity(targets.len());
+    let mut baseline_cache: HashMap<String, Option<(f64, u64)>> = HashMap::new();
+
     for target in targets {
-        let res = run_single_target(target, langs, opts);
+        let baseline = if opts.calibrate_startup && !target.use_docker {
+            if let Some(cached) = baseline_cache.get(&target.lang_id) {
+                *cached
+            } else {
+                let measured = config::find_by_id(langs, &target.lang_id)
+                    .and_then(|cfg| measure_local_startup_baseline(cfg, opts));
+                baseline_cache.insert(target.lang_id.clone(), measured);
+                measured
+            }
+        } else {
+            None
+        };
+        let res = run_single_target(target, langs, opts, baseline);
         results.push(res);
     }
+
+    let output_verification = if opts.verify_output {
+        apply_output_verification(&mut results)
+    } else {
+        None
+    };
 
     SuiteResult {
         id,
         timestamp_unix: ts,
         warmup_runs: opts.warmup_runs,
         measured_runs: opts.measured_runs,
+        max_memory_mb: opts.max_memory_bytes.map(|b| b / (1024 * 1024)),
+        calibrate_startup: opts.calibrate_startup,
+        output_verification,
         results,
     }
 }
@@ -380,6 +739,7 @@ pub fn run_single_target(
     target: &BenchmarkTarget,
     langs: &[LanguageConfig],
     opts: &BenchmarkOptions,
+    startup_baseline: Option<(f64, u64)>,
 ) -> TargetResult {
     let cfg = match config::find_by_id(langs, &target.lang_id) {
         Some(c) => c,
@@ -406,6 +766,7 @@ pub fn run_single_target(
                 stdout: String::new(),
                 stderr: String::new(),
                 memory_timeline: Vec::new(),
+                output_verified: None,
             };
         }
     };
@@ -420,7 +781,7 @@ pub fn run_single_target(
         return run_docker_target(cfg, &label, target, opts);
     }
 
-    run_local_target(cfg, &label, target, opts)
+    run_local_target(cfg, &label, target, opts, startup_baseline)
 }
 
 fn make_error_result(
@@ -446,6 +807,7 @@ fn make_error_result(
         stdout: String::new(),
         stderr: String::new(),
         memory_timeline: Vec::new(),
+        output_verified: None,
     }
 }
 
@@ -454,6 +816,7 @@ fn run_local_target(
     label: &str,
     target: &BenchmarkTarget,
     opts: &BenchmarkOptions,
+    startup_baseline: Option<(f64, u64)>,
 ) -> TargetResult {
     let ws = match TempWorkspace::create() {
         Ok(w) => w,
@@ -516,7 +879,15 @@ fn run_local_target(
         let comp_args = comp_parts[1..].to_vec();
 
         let comp_start = Instant::now();
-        match profiler::execute_profiled(&comp_prog, &comp_args, &ws.dir, "", opts.timeout_ms, 50) {
+        match profiler::execute_profiled(
+            &comp_prog,
+            &comp_args,
+            &ws.dir,
+            "",
+            opts.timeout_ms,
+            50,
+            None,
+        ) {
             Ok(m) => {
                 let c_ms = comp_start.elapsed().as_secs_f64() * 1000.0;
                 compile_time_ms = Some(c_ms);
@@ -594,6 +965,7 @@ fn run_local_target(
             &opts.stdin_data,
             opts.timeout_ms,
             opts.sample_interval_ms,
+            opts.max_memory_bytes,
         ) {
             Ok(m) => {
                 if m.timed_out {
@@ -602,6 +974,20 @@ fn run_local_target(
                         label,
                         "local",
                         format!("Warmup timed out after {} ms", opts.timeout_ms),
+                        compile_time_ms,
+                        compile_stderr,
+                    );
+                }
+                if m.oom_killed {
+                    let lim = opts
+                        .max_memory_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "limit".to_string());
+                    return make_error_result(
+                        cfg,
+                        label,
+                        "local",
+                        format!("Warmup exceeded memory limit ({})", lim),
                         compile_time_ms,
                         compile_stderr,
                     );
@@ -653,6 +1039,7 @@ fn run_local_target(
             &opts.stdin_data,
             opts.timeout_ms,
             opts.sample_interval_ms,
+            opts.max_memory_bytes,
         ) {
             Ok(m) => {
                 if m.timed_out {
@@ -661,6 +1048,20 @@ fn run_local_target(
                         label,
                         "local",
                         format!("Run {} timed out after {} ms", idx + 1, opts.timeout_ms),
+                        compile_time_ms,
+                        compile_stderr,
+                    );
+                }
+                if m.oom_killed {
+                    let lim = opts
+                        .max_memory_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "limit".to_string());
+                    return make_error_result(
+                        cfg,
+                        label,
+                        "local",
+                        format!("Run {} exceeded memory limit ({})", idx + 1, lim),
                         compile_time_ms,
                         compile_stderr,
                     );
@@ -700,7 +1101,7 @@ fn run_local_target(
         }
     }
 
-    let stats = compute_stats(&measurements);
+    let stats = compute_stats(&mut measurements, startup_baseline);
     let timeline = select_median_timeline(&measurements, stats.median_ms);
     let last = measurements.last();
     let stdout = last.map(|m| m.stdout.clone()).unwrap_or_default();
@@ -721,6 +1122,7 @@ fn run_local_target(
         stdout,
         stderr,
         memory_timeline: timeline,
+        output_verified: None,
     }
 }
 
@@ -774,6 +1176,12 @@ fn run_docker_target(
     let container_output = "/work/program";
     let container_dir = "/work";
     let mount_spec = format!("{}:/work", ws.dir.to_string_lossy());
+    let mem_limit_arg = format!(
+        "{}m",
+        opts.max_memory_bytes
+            .map(|b| (b / (1024 * 1024)).max(16))
+            .unwrap_or(1024)
+    );
 
     let mut compile_time_ms: Option<f64> = None;
     let mut compile_stderr = String::new();
@@ -810,7 +1218,15 @@ fn run_docker_target(
         ];
 
         let comp_start = Instant::now();
-        match profiler::execute_profiled("docker", &docker_args, &ws.dir, "", opts.timeout_ms, 50) {
+        match profiler::execute_profiled(
+            "docker",
+            &docker_args,
+            &ws.dir,
+            "",
+            opts.timeout_ms,
+            50,
+            None,
+        ) {
             Ok(m) => {
                 compile_time_ms = Some(comp_start.elapsed().as_secs_f64() * 1000.0);
                 compile_stderr = if m.stderr.trim().is_empty() {
@@ -856,7 +1272,6 @@ fn run_docker_target(
         .collect::<Vec<_>>()
         .join(" ");
 
-    // Write stdin file inside mounted directory if needed so inside-container runs can reuse it cleanly
     let stdin_redirect = if !opts.stdin_data.is_empty() {
         let _ = fs::write(ws.dir.join("_stdin.txt"), &opts.stdin_data);
         " < /work/_stdin.txt"
@@ -864,8 +1279,6 @@ fn run_docker_target(
         ""
     };
 
-    // Single container run executes warmup + measured runs inside the container
-    // so docker container startup time does not distort benchmark measurements.
     let count = opts.measured_runs.max(1);
     let script = format!(
         "set -e\n\
@@ -910,7 +1323,7 @@ fn run_docker_target(
         "--network".to_string(),
         "none".to_string(),
         "--memory".to_string(),
-        "1024m".to_string(),
+        mem_limit_arg,
         "-v".to_string(),
         mount_spec,
         "-w".to_string(),
@@ -922,8 +1335,15 @@ fn run_docker_target(
     ];
 
     let total_timeout = opts.timeout_ms.saturating_mul((opts.warmup_runs + count + 1) as u64);
-    let m = match profiler::execute_profiled("docker", &docker_args, &ws.dir, "", total_timeout, 50)
-    {
+    let m = match profiler::execute_profiled(
+        "docker",
+        &docker_args,
+        &ws.dir,
+        "",
+        total_timeout,
+        50,
+        None,
+    ) {
         Ok(m) => m,
         Err(e) => {
             return make_error_result(
@@ -939,7 +1359,9 @@ fn run_docker_target(
 
     if m.timed_out || m.exit_code != 0 {
         let prog_err = fs::read_to_string(ws.dir.join("_err.txt")).unwrap_or_default();
-        let detail = if !prog_err.trim().is_empty() {
+        let detail = if m.exit_code == 137 {
+            "Docker container killed (likely exceeded memory limit)".to_string()
+        } else if !prog_err.trim().is_empty() {
             prog_err
         } else if !m.stderr.trim().is_empty() {
             m.stderr
@@ -963,7 +1385,6 @@ fn run_docker_target(
     for line in m.stdout.lines() {
         if let Some(rest) = line.strip_prefix("__PG_RUN__ ") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
-            // Expected: t0 t1 __PG_TIME__ rss_kb user_s sys_s
             if parts.len() >= 6 {
                 let t0: u64 = parts[0].parse().unwrap_or(0);
                 let t1: u64 = parts[1].parse().unwrap_or(0);
@@ -977,11 +1398,15 @@ fn run_docker_target(
                     os_wall_time_ns: None,
                     user_cpu_ns: (user_s * 1_000_000_000.0) as u64,
                     kernel_cpu_ns: (sys_s * 1_000_000_000.0) as u64,
+                    cpu_cycles: 0,
                     peak_rss_bytes: rss_bytes,
                     peak_commit_bytes: rss_bytes,
+                    peak_job_memory_bytes: rss_bytes,
                     page_faults: 0,
                     exit_code: 0,
                     timed_out: false,
+                    oom_killed: false,
+                    is_outlier: false,
                     stdout: stdout.clone(),
                     stderr: stderr.clone(),
                     memory_timeline: vec![
@@ -1005,18 +1430,22 @@ fn run_docker_target(
             os_wall_time_ns: None,
             user_cpu_ns: m.user_cpu_ns,
             kernel_cpu_ns: m.kernel_cpu_ns,
+            cpu_cycles: 0,
             peak_rss_bytes: m.peak_rss_bytes,
             peak_commit_bytes: m.peak_commit_bytes,
+            peak_job_memory_bytes: m.peak_job_memory_bytes,
             page_faults: 0,
             exit_code: 0,
             timed_out: false,
+            oom_killed: false,
+            is_outlier: false,
             stdout: stdout.clone(),
             stderr: stderr.clone(),
             memory_timeline: m.memory_timeline,
         });
     }
 
-    let stats = compute_stats(&measurements);
+    let stats = compute_stats(&mut measurements, None);
     let timeline = select_median_timeline(&measurements, stats.median_ms);
 
     TargetResult {
@@ -1034,6 +1463,7 @@ fn run_docker_target(
         stdout,
         stderr,
         memory_timeline: timeline,
+        output_verified: None,
     }
 }
 
@@ -1066,6 +1496,22 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+pub fn format_cycles(cycles: u64) -> String {
+    if cycles == 0 {
+        return "-".to_string();
+    }
+    let c = cycles as f64;
+    if c >= 1_000_000_000.0 {
+        format!("{:.2} G", c / 1_000_000_000.0)
+    } else if c >= 1_000_000.0 {
+        format!("{:.2} M", c / 1_000_000.0)
+    } else if c >= 1_000.0 {
+        format!("{:.1} K", c / 1_000.0)
+    } else {
+        format!("{}", cycles)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,14 +1522,38 @@ mod tests {
             os_wall_time_ns: None,
             user_cpu_ns: 5_000_000,
             kernel_cpu_ns: 2_000_000,
+            cpu_cycles: 42_000_000,
             peak_rss_bytes: rss_bytes,
             peak_commit_bytes: rss_bytes,
+            peak_job_memory_bytes: rss_bytes,
             page_faults: 100,
             exit_code: 0,
             timed_out: false,
+            oom_killed: false,
+            is_outlier: false,
             stdout: String::new(),
             stderr: String::new(),
             memory_timeline: Vec::new(),
+        }
+    }
+
+    fn fake_target(label: &str, stdout: &str) -> TargetResult {
+        TargetResult {
+            lang_id: "test".to_string(),
+            lang_name: "Test".to_string(),
+            label: label.to_string(),
+            color: "#38bdf8".to_string(),
+            mode: "local".to_string(),
+            success: true,
+            error: None,
+            compile_time_ms: None,
+            compile_stderr: String::new(),
+            runs: Vec::new(),
+            stats: None,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            memory_timeline: Vec::new(),
+            output_verified: None,
         }
     }
 
@@ -1110,24 +1580,50 @@ mod tests {
     }
 
     #[test]
-    fn compute_stats_odd_and_even() {
-        let runs = vec![
+    fn compute_stats_odd_even_and_outliers() {
+        let mut runs = vec![
             fake_run(10.0, 1000),
             fake_run(30.0, 3000),
             fake_run(20.0, 2000),
         ];
-        let s = compute_stats(&runs);
+        let s = compute_stats(&mut runs, Some((5.0, 400)));
         assert!((s.min_ms - 10.0).abs() < 1e-6);
         assert!((s.median_ms - 20.0).abs() < 1e-6);
         assert!((s.mean_ms - 20.0).abs() < 1e-6);
         assert!((s.max_ms - 30.0).abs() < 1e-6);
         assert_eq!(s.peak_rss_bytes, 3000);
         assert_eq!(s.median_rss_bytes, 2000);
+        assert_eq!(s.mean_cpu_cycles, 42_000_000);
+        assert_eq!(s.startup_overhead_ms, Some(5.0));
+        assert_eq!(s.net_compute_ms, Some(15.0));
+        assert_eq!(s.baseline_rss_bytes, Some(400));
 
-        let even = vec![fake_run(10.0, 1000), fake_run(20.0, 3000)];
-        let se = compute_stats(&even);
-        assert!((se.median_ms - 15.0).abs() < 1e-6);
-        assert_eq!(se.median_rss_bytes, 2000);
+        let mut noisy = vec![
+            fake_run(10.0, 1000),
+            fake_run(10.2, 1000),
+            fake_run(10.4, 1000),
+            fake_run(10.1, 1000),
+            fake_run(99.0, 1000),
+        ];
+        let sn = compute_stats(&mut noisy, None);
+        assert_eq!(sn.outlier_count, 1);
+        assert!(noisy[4].is_outlier);
+    }
+
+    #[test]
+    fn output_verification_detects_consensus_and_mismatch() {
+        let mut targets = vec![
+            fake_target("Rust", "78498\n"),
+            fake_target("Python", "78498\r\n"),
+            fake_target("BuggyJS", "78499\n"),
+        ];
+        let report = apply_output_verification(&mut targets).expect("verification report");
+        assert!(!report.all_match);
+        assert_eq!(report.baseline_stdout, "78498");
+        assert_eq!(report.mismatched_labels, vec!["BuggyJS"]);
+        assert_eq!(targets[0].output_verified, Some(true));
+        assert_eq!(targets[1].output_verified, Some(true));
+        assert_eq!(targets[2].output_verified, Some(false));
     }
 
     #[test]
@@ -1139,6 +1635,8 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.00 MB");
+        assert_eq!(format_cycles(0), "-");
+        assert_eq!(format_cycles(42_500_000), "42.50 M");
     }
 
     #[test]

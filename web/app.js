@@ -22,6 +22,21 @@
     }, 3000);
   }
 
+  function showTooltip(evt, html) {
+    const tip = $("#chartTooltip");
+    tip.innerHTML = html;
+    tip.hidden = false;
+    const pad = 14;
+    const x = Math.min(evt.clientX + pad, window.innerWidth - tip.offsetWidth - 12);
+    const y = Math.min(evt.clientY + pad, window.innerHeight - tip.offsetHeight - 12);
+    tip.style.left = `${Math.max(8, x)}px`;
+    tip.style.top = `${Math.max(8, y)}px`;
+  }
+
+  function hideTooltip() {
+    $("#chartTooltip").hidden = true;
+  }
+
   function escapeHtml(str) {
     return String(str ?? "")
       .replace(/&/g, "&amp;")
@@ -46,6 +61,14 @@
     if (bytes >= mb) return `${(bytes / mb).toFixed(2)} MB`;
     if (bytes >= kb) return `${(bytes / kb).toFixed(1)} KB`;
     return `${bytes} B`;
+  }
+
+  function formatCycles(cycles) {
+    if (!cycles || cycles <= 0) return "-";
+    if (cycles >= 1e9) return `${(cycles / 1e9).toFixed(2)} G`;
+    if (cycles >= 1e6) return `${(cycles / 1e6).toFixed(2)} M`;
+    if (cycles >= 1e3) return `${(cycles / 1e3).toFixed(1)} K`;
+    return `${cycles}`;
   }
 
   function findLang(id) {
@@ -84,7 +107,6 @@
       renderLanguagesManager();
       renderHistory();
 
-      // Load initial preset (prefer languages installed locally)
       if (state.presets.length > 0) {
         loadPreset(state.presets[0].id, true);
       } else if (state.languages.length > 0) {
@@ -119,6 +141,10 @@
       panel.hidden = !panel.hidden;
     });
 
+    $("#saveSuiteBtn").addEventListener("click", exportSuiteConfig);
+    $("#loadSuiteBtn").addEventListener("click", () => $("#loadSuiteFileInput").click());
+    $("#loadSuiteFileInput").addEventListener("change", importSuiteConfig);
+
     $("#runBenchmarkBtn").addEventListener("click", runBenchmark);
     $("#exportMdBtn").addEventListener("click", exportMarkdown);
     $("#exportCsvBtn").addEventListener("click", exportCsv);
@@ -128,6 +154,7 @@
     $("#rescanLangsBtn").addEventListener("click", async () => {
       const resp = await api("/api/languages");
       state.languages = resp.languages || [];
+      renderSystemPills();
       renderDropdowns();
       renderLanguagesManager();
       renderTargets();
@@ -145,6 +172,71 @@
     });
   }
 
+  function exportSuiteConfig() {
+    if (state.targets.length === 0) {
+      showToast("No targets to export.");
+      return;
+    }
+    const maxMemRaw = Number($("#maxMemInput").value);
+    const payload = {
+      format: "polygauge-suite-v1",
+      warmup_runs: Math.max(0, Number($("#warmupInput").value) || 0),
+      measured_runs: Math.max(1, Number($("#runsInput").value) || 5),
+      timeout_ms: Math.max(1, Number($("#timeoutInput").value) || 30) * 1000,
+      max_memory_mb: maxMemRaw > 0 ? maxMemRaw : null,
+      verify_output: $("#verifyOutputInput").checked,
+      calibrate_startup: $("#calibrateInput").checked,
+      stdin_data: $("#stdinInput").value || "",
+      targets: state.targets.map((t) => ({
+        lang_id: t.lang_id,
+        label: t.label,
+        code: t.code,
+        use_docker: t.use_docker,
+      })),
+    };
+    downloadFile("suite.polygauge.json", JSON.stringify(payload, null, 2), "application/json");
+    showToast("Exported suite.polygauge.json");
+  }
+
+  async function importSuiteConfig(e) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text);
+      if (!Array.isArray(data.targets) || data.targets.length === 0) {
+        throw new Error("Suite file must contain a non-empty 'targets' array.");
+      }
+      if (data.warmup_runs !== undefined) $("#warmupInput").value = data.warmup_runs;
+      if (data.measured_runs !== undefined) $("#runsInput").value = data.measured_runs;
+      if (data.timeout_ms !== undefined) $("#timeoutInput").value = Math.round(data.timeout_ms / 1000);
+      if (data.max_memory_mb !== undefined && data.max_memory_mb !== null) {
+        $("#maxMemInput").value = data.max_memory_mb;
+      } else {
+        $("#maxMemInput").value = "";
+      }
+      if (data.verify_output !== undefined) $("#verifyOutputInput").checked = Boolean(data.verify_output);
+      if (data.calibrate_startup !== undefined) $("#calibrateInput").checked = Boolean(data.calibrate_startup);
+      if (data.stdin_data !== undefined) {
+        $("#stdinInput").value = data.stdin_data;
+        if (data.stdin_data) $("#stdinPanel").hidden = false;
+      }
+
+      state.targets = data.targets.map((t) => ({
+        uid: state.nextCardId++,
+        lang_id: t.lang_id,
+        label: t.label || findLang(t.lang_id)?.name || t.lang_id,
+        code: t.code || "",
+        use_docker: Boolean(t.use_docker),
+      }));
+      renderTargets();
+      showToast(`Loaded ${state.targets.length} target(s) from ${file.name}`);
+    } catch (err) {
+      showToast(`Import failed: ${err.message}`);
+    }
+  }
+
   function renderSystemPills() {
     const s = state.system;
     if (!s) return;
@@ -153,6 +245,7 @@
     const dockerClass = s.docker_version ? "ok" : "";
     const dockerText = s.docker_version ? "Docker: Ready" : "Docker: Not Detected";
     $("#systemPills").innerHTML = `
+      <span class="sys-pill">v${escapeHtml(s.version)}</span>
       <span class="sys-pill">${escapeHtml(s.os)} / ${escapeHtml(s.arch)}</span>
       <span class="sys-pill">${s.cpu_cores} CPU Threads</span>
       <span class="sys-pill ${dockerClass}">${dockerText}</span>
@@ -164,7 +257,6 @@
       .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`)
       .join("");
 
-    // Sort installed languages first
     const sorted = [...state.languages].sort((a, b) => Number(b.installed) - Number(a.installed));
     $("#addLangSelect").innerHTML = sorted
       .map((l) => {
@@ -241,7 +333,13 @@
         let metricBadge = `<span class="muted">.${escapeHtml(lang.extension)}</span>`;
         if (lastRes) {
           if (lastRes.success && lastRes.stats) {
-            metricBadge = `<span class="target-metric-badge">${formatMs(lastRes.stats.median_ms)} &middot; ${formatBytes(lastRes.stats.peak_rss_bytes)}</span>`;
+            const verTag =
+              lastRes.output_verified === true
+                ? " · Match"
+                : lastRes.output_verified === false
+                  ? " · MISMATCH"
+                  : "";
+            metricBadge = `<span class="target-metric-badge ${lastRes.output_verified === false ? "err" : ""}">${formatMs(lastRes.stats.median_ms)} &middot; ${formatBytes(lastRes.stats.peak_rss_bytes)}${verTag}</span>`;
           } else {
             metricBadge = `<span class="target-metric-badge err">Failed</span>`;
           }
@@ -324,13 +422,17 @@
     const label = $("#runBtnLabel");
     btn.disabled = true;
     spinner.hidden = false;
-    label.textContent = "Benchmarking...";
+    label.textContent = $("#calibrateInput").checked ? "Calibrating & Benchmarking..." : "Benchmarking...";
 
     try {
+      const maxMemVal = Number($("#maxMemInput").value);
       const payload = {
         warmup_runs: Math.max(0, Number($("#warmupInput").value) || 0),
         measured_runs: Math.max(1, Number($("#runsInput").value) || 5),
         timeout_ms: Math.max(1, Number($("#timeoutInput").value) || 30) * 1000,
+        max_memory_mb: maxMemVal > 0 ? maxMemVal : null,
+        verify_output: $("#verifyOutputInput").checked,
+        calibrate_startup: $("#calibrateInput").checked,
         stdin_data: $("#stdinInput").value || "",
         targets: state.targets.map((t) => ({
           lang_id: t.lang_id,
@@ -360,13 +462,35 @@
     }
   }
 
-  // ==================== RESULTS & SVG CHARTS ====================
+  // ==================== RESULTS & INTERACTIVE SVG CHARTS ====================
   function renderResults(suite) {
     const sec = $("#resultsSection");
     sec.hidden = false;
 
     const when = new Date((suite.timestamp_unix || 0) * 1000).toLocaleString();
-    $("#resultsMeta").textContent = `Run ${suite.id} · ${when} · Warmup: ${suite.warmup_runs}, Measured iterations: ${suite.measured_runs}`;
+    const extraMeta = [
+      suite.max_memory_mb ? `Max RAM: ${suite.max_memory_mb} MB` : null,
+      suite.calibrate_startup ? "Startup Calibration: ON" : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    $("#resultsMeta").textContent = `Run ${suite.id} · ${when} · Warmup: ${suite.warmup_runs}, Runs: ${suite.measured_runs}${extraMeta ? ` · ${extraMeta}` : ""}`;
+
+    // Output Verification Banner
+    const banner = $("#verifyBanner");
+    const ov = suite.output_verification;
+    if (ov) {
+      banner.hidden = false;
+      if (ov.all_match) {
+        banner.className = "verify-banner ok";
+        banner.innerHTML = `<span>Output Verified: All languages produced identical stdout</span><span style="font-family:var(--mono);font-size:12px;opacity:0.9;">"${escapeHtml(ov.baseline_stdout.slice(0, 72))}"</span>`;
+      } else {
+        banner.className = "verify-banner mismatch";
+        banner.innerHTML = `<span>Output Mismatch Detected! Baseline (${escapeHtml(ov.baseline_label)}) differs from: ${escapeHtml((ov.mismatched_labels || []).join(", "))}</span><span>Inspect outputs below</span>`;
+      }
+    } else {
+      banner.hidden = true;
+    }
 
     const ok = (suite.results || []).filter((r) => r.success && r.stats);
     const byTime = [...ok].sort((a, b) => a.stats.median_ms - b.stats.median_ms);
@@ -376,6 +500,7 @@
     const slowest = byTime[byTime.length - 1];
     const lightest = byMem[0];
     const heaviest = byMem[byMem.length - 1];
+    const totalOutliers = ok.reduce((sum, r) => sum + (r.stats.outlier_count || 0), 0);
 
     const speedupText =
       fastest && slowest && fastest.stats.median_ms > 0 && byTime.length > 1
@@ -403,88 +528,209 @@
         <div class="summary-sub">${escapeHtml(memRatioText)}</div>
       </div>
       <div class="summary-card">
-        <div class="summary-label">Targets Completed</div>
+        <div class="summary-label">Targets &amp; Stability</div>
         <div class="summary-value">${ok.length} / ${(suite.results || []).length}</div>
-        <div class="summary-sub">${(suite.results || []).length - ok.length === 0 ? "All targets succeeded" : "Check diagnostics below for errors"}</div>
+        <div class="summary-sub">${totalOutliers === 0 ? "No IQR timing outliers detected" : `${totalOutliers} timing outlier(s) flagged`}</div>
       </div>
     `;
 
-    renderBarChart(
-      $("#timeChart"),
-      byTime.map((r) => ({
-        label: r.label,
-        color: r.color,
-        value: r.stats.median_ms,
-        min: r.stats.min_ms,
-        max: r.stats.max_ms,
-        display: `${formatMs(r.stats.median_ms)} (${fastest && fastest.stats.median_ms > 0 ? (r.stats.median_ms / fastest.stats.median_ms).toFixed(2) + "x" : "1.00x"})`,
-      })),
-      true
-    );
-
-    renderBarChart(
-      $("#memoryChart"),
-      byMem.map((r) => ({
-        label: r.label,
-        color: r.color,
-        value: r.stats.peak_rss_bytes,
-        display: `${formatBytes(r.stats.peak_rss_bytes)} (${lightest && lightest.stats.peak_rss_bytes > 0 ? (r.stats.peak_rss_bytes / lightest.stats.peak_rss_bytes).toFixed(2) + "x" : "1.00x"})`,
-      })),
-      false
-    );
-
+    renderTimeBarChart($("#timeChart"), byTime, fastest ? fastest.stats.median_ms : null);
+    renderMemoryBarChart($("#memoryChart"), byMem, lightest ? lightest.stats.peak_rss_bytes : null);
     renderTimelineChart($("#timelineChart"), ok);
     renderMetricsTable(suite.results || [], fastest ? fastest.stats.median_ms : null);
     renderOutputs(suite.results || []);
   }
 
-  function renderBarChart(container, items, showWhiskers) {
+  function renderTimeBarChart(container, items, bestMs) {
     if (!items.length) {
       container.innerHTML = `<p class="muted">No successful measurements to chart.</p>`;
       return;
     }
 
-    const rowH = 38;
+    const rowH = 42;
     const padTop = 12;
     const padBottom = 14;
     const labelW = 150;
-    const valueW = 145;
-    const width = 620;
+    const valueW = 150;
+    const width = 640;
     const barAreaW = width - labelW - valueW;
     const height = padTop + items.length * rowH + padBottom;
     const maxVal = Math.max(
-      ...items.map((it) => (showWhiskers && it.max ? it.max : it.value)),
+      ...items.map((r) => Math.max(r.stats.max_ms || 0, r.stats.median_ms || 0)),
       1e-9
     );
 
     const rows = items
-      .map((it, idx) => {
+      .map((r, idx) => {
         const y = padTop + idx * rowH;
-        const barW = Math.max(3, (it.value / maxVal) * barAreaW);
-        let whisker = "";
-        if (showWhiskers && it.min !== undefined && it.max !== undefined) {
-          const x1 = labelW + (it.min / maxVal) * barAreaW;
-          const x2 = labelW + (it.max / maxVal) * barAreaW;
-          const cy = y + 14;
-          whisker = `
-            <line x1="${x1.toFixed(1)}" y1="${cy}" x2="${x2.toFixed(1)}" y2="${cy}" stroke="#f8fafc" stroke-width="1.5" stroke-opacity="0.75" />
-            <line x1="${x1.toFixed(1)}" y1="${cy - 4}" x2="${x1.toFixed(1)}" y2="${cy + 4}" stroke="#f8fafc" stroke-width="1.5" stroke-opacity="0.75" />
-            <line x1="${x2.toFixed(1)}" y1="${cy - 4}" x2="${x2.toFixed(1)}" y2="${cy + 4}" stroke="#f8fafc" stroke-width="1.5" stroke-opacity="0.75" />
+        const st = r.stats;
+        const totalW = Math.max(3, (st.median_ms / maxVal) * barAreaW);
+        const bootMs = st.startup_overhead_ms ?? null;
+        const bootW = bootMs !== null ? Math.min(totalW, (bootMs / maxVal) * barAreaW) : 0;
+
+        let barRects = "";
+        if (bootMs !== null && bootW > 1) {
+          barRects = `
+            <rect x="${labelW}" y="${y + 5}" width="${bootW.toFixed(1)}" height="20" rx="4" fill="${escapeHtml(r.color)}" fill-opacity="0.32" />
+            <rect x="${(labelW + bootW).toFixed(1)}" y="${y + 5}" width="${Math.max(2, totalW - bootW).toFixed(1)}" height="20" rx="4" fill="${escapeHtml(r.color)}" fill-opacity="0.92" />
           `;
+        } else {
+          barRects = `<rect x="${labelW}" y="${y + 5}" width="${totalW.toFixed(1)}" height="20" rx="5" fill="${escapeHtml(r.color)}" fill-opacity="0.88" />`;
         }
+
+        const x1 = labelW + (st.min_ms / maxVal) * barAreaW;
+        const x2 = labelW + (st.max_ms / maxVal) * barAreaW;
+        const cy = y + 15;
+        const whisker = `
+          <line x1="${x1.toFixed(1)}" y1="${cy}" x2="${x2.toFixed(1)}" y2="${cy}" stroke="#f8fafc" stroke-width="1.4" stroke-opacity="0.7" />
+          <line x1="${x1.toFixed(1)}" y1="${cy - 4}" x2="${x1.toFixed(1)}" y2="${cy + 4}" stroke="#f8fafc" stroke-width="1.4" stroke-opacity="0.7" />
+          <line x1="${x2.toFixed(1)}" y1="${cy - 4}" x2="${x2.toFixed(1)}" y2="${cy + 4}" stroke="#f8fafc" stroke-width="1.4" stroke-opacity="0.7" />
+        `;
+
+        // Individual iteration distribution dots (highlight outliers in amber)
+        const dots = (r.runs || [])
+          .map((run, ri) => {
+            const dx = labelW + (run.wall_time_ms / maxVal) * barAreaW;
+            const fill = run.is_outlier ? "#f59e0b" : "#f8fafc";
+            const radius = run.is_outlier ? 3.5 : 2.3;
+            return `<circle class="run-dot" cx="${dx.toFixed(1)}" cy="${cy}" r="${radius}" fill="${fill}" stroke="#0b0f17" stroke-width="0.9" data-idx="${idx}" data-run="${ri}" />`;
+          })
+          .join("");
+
+        const rel = bestMs && bestMs > 0 ? `${(st.median_ms / bestMs).toFixed(2)}x` : "1.00x";
+        const display = `${formatMs(st.median_ms)} (${rel})`;
+
         return `
-          <g>
-            <text x="${labelW - 10}" y="${y + 18}" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="600">${escapeHtml(it.label.slice(0, 20))}</text>
-            <rect x="${labelW}" y="${y + 4}" width="${barAreaW}" height="20" rx="5" fill="#0d1320" />
-            <rect x="${labelW}" y="${y + 4}" width="${barW.toFixed(1)}" height="20" rx="5" fill="${escapeHtml(it.color)}" fill-opacity="0.88" />
+          <g class="bar-row" data-idx="${idx}" style="cursor:pointer;">
+            <text x="${labelW - 10}" y="${y + 19}" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="600">${escapeHtml(r.label.slice(0, 20))}</text>
+            <rect x="${labelW}" y="${y + 5}" width="${barAreaW}" height="20" rx="5" fill="#0d1320" />
+            ${barRects}
             ${whisker}
-            <text x="${labelW + barAreaW + 10}" y="${y + 18}" fill="#e2e8f0" font-size="11.5" font-family="monospace">${escapeHtml(it.display)}</text>
+            ${dots}
+            <text x="${labelW + barAreaW + 10}" y="${y + 19}" fill="#e2e8f0" font-size="11.5" font-family="monospace">${escapeHtml(display)}</text>
           </g>
         `;
       })
       .join("");
 
     container.innerHTML = `<svg viewBox="0 0 ${width} ${height}" role="img">${rows}</svg>`;
+
+    container.querySelectorAll(".bar-row").forEach((g) => {
+      const r = items[Number(g.dataset.idx)];
+      g.addEventListener("mousemove", (evt) => {
+        const st = r.stats;
+        let extra = "";
+        if (st.startup_overhead_ms !== null && st.startup_overhead_ms !== undefined) {
+          extra += `<div>Startup: ${formatMs(st.startup_overhead_ms)}</div><div>Net Compute: ${formatMs(st.net_compute_ms)}</div>`;
+        }
+        if (st.mean_cpu_cycles > 0) {
+          extra += `<div>CPU Cycles: ${formatCycles(st.mean_cpu_cycles)}</div>`;
+        }
+        showTooltip(
+          evt,
+          `<div style="color:${escapeHtml(r.color)};font-weight:700;">${escapeHtml(r.label)}</div>
+           <div>Median: ${formatMs(st.median_ms)}</div>
+           <div>Min / Max: ${formatMs(st.min_ms)} / ${formatMs(st.max_ms)}</div>
+           <div>P95 / StdDev: ${formatMs(st.p95_ms)} / &plusmn;${formatMs(st.stddev_ms)}</div>
+           ${extra}`
+        );
+      });
+      g.addEventListener("mouseleave", hideTooltip);
+    });
+
+    container.querySelectorAll(".run-dot").forEach((dot) => {
+      dot.addEventListener("mousemove", (evt) => {
+        evt.stopPropagation();
+        const r = items[Number(dot.dataset.idx)];
+        const ri = Number(dot.dataset.run);
+        const run = r.runs[ri];
+        showTooltip(
+          evt,
+          `<div style="color:${escapeHtml(r.color)};font-weight:700;">${escapeHtml(r.label)} · Run #${ri + 1}</div>
+           <div>Wall: ${formatMs(run.wall_time_ms)} ${run.is_outlier ? '<span style="color:#fbbf24;">(OUTLIER)</span>' : ""}</div>
+           <div>Peak RSS: ${formatBytes(run.peak_rss_bytes)}</div>
+           <div>Cycles: ${formatCycles(run.cpu_cycles)}</div>`
+        );
+      });
+      dot.addEventListener("mouseleave", hideTooltip);
+    });
+  }
+
+  function renderMemoryBarChart(container, items, lightestBytes) {
+    if (!items.length) {
+      container.innerHTML = `<p class="muted">No successful measurements to chart.</p>`;
+      return;
+    }
+
+    const rowH = 42;
+    const padTop = 12;
+    const padBottom = 14;
+    const labelW = 150;
+    const valueW = 150;
+    const width = 640;
+    const barAreaW = width - labelW - valueW;
+    const height = padTop + items.length * rowH + padBottom;
+    const maxVal = Math.max(...items.map((r) => r.stats.peak_rss_bytes || 0), 1);
+
+    const rows = items
+      .map((r, idx) => {
+        const y = padTop + idx * rowH;
+        const st = r.stats;
+        const barW = Math.max(3, (st.peak_rss_bytes / maxVal) * barAreaW);
+        const rel =
+          lightestBytes && lightestBytes > 0
+            ? `${(st.peak_rss_bytes / lightestBytes).toFixed(2)}x`
+            : "1.00x";
+        const display = `${formatBytes(st.peak_rss_bytes)} (${rel})`;
+
+        return `
+          <g class="mem-row" data-idx="${idx}" style="cursor:pointer;">
+            <text x="${labelW - 10}" y="${y + 19}" text-anchor="end" fill="#cbd5e1" font-size="12" font-weight="600">${escapeHtml(r.label.slice(0, 20))}</text>
+            <rect x="${labelW}" y="${y + 5}" width="${barAreaW}" height="20" rx="5" fill="#0d1320" />
+            <rect x="${labelW}" y="${y + 5}" width="${barW.toFixed(1)}" height="20" rx="5" fill="${escapeHtml(r.color)}" fill-opacity="0.88" />
+            <text x="${labelW + barAreaW + 10}" y="${y + 19}" fill="#e2e8f0" font-size="11.5" font-family="monospace">${escapeHtml(display)}</text>
+          </g>
+        `;
+      })
+      .join("");
+
+    container.innerHTML = `<svg viewBox="0 0 ${width} ${height}" role="img">${rows}</svg>`;
+
+    container.querySelectorAll(".mem-row").forEach((g) => {
+      const r = items[Number(g.dataset.idx)];
+      g.addEventListener("mousemove", (evt) => {
+        const st = r.stats;
+        const jobMem = st.peak_job_memory_bytes
+          ? `<div>Job Tree Peak Commit: ${formatBytes(st.peak_job_memory_bytes)}</div>`
+          : "";
+        showTooltip(
+          evt,
+          `<div style="color:${escapeHtml(r.color)};font-weight:700;">${escapeHtml(r.label)}</div>
+           <div>Peak RSS: ${formatBytes(st.peak_rss_bytes)}</div>
+           <div>Median RSS: ${formatBytes(st.median_rss_bytes)}</div>
+           ${jobMem}
+           <div>Avg Page Faults: ${Math.round(st.mean_page_faults || 0).toLocaleString()}</div>`
+        );
+      });
+      g.addEventListener("mouseleave", hideTooltip);
+    });
+  }
+
+  function interpolateRss(timeline, t) {
+    if (!timeline || timeline.length === 0) return null;
+    if (t <= timeline[0].time_ms) return timeline[0].rss_bytes;
+    const last = timeline[timeline.length - 1];
+    if (t > last.time_ms) return null;
+    for (let i = 1; i < timeline.length; i++) {
+      const a = timeline[i - 1];
+      const b = timeline[i];
+      if (t >= a.time_ms && t <= b.time_ms) {
+        const span = Math.max(b.time_ms - a.time_ms, 1e-9);
+        const ratio = (t - a.time_ms) / span;
+        return a.rss_bytes + ratio * (b.rss_bytes - a.rss_bytes);
+      }
+    }
+    return last.rss_bytes;
   }
 
   function renderTimelineChart(container, results) {
@@ -495,8 +741,8 @@
     }
 
     const width = 920;
-    const height = 240;
-    const pad = { top: 20, right: 24, bottom: 38, left: 74 };
+    const height = 248;
+    const pad = { top: 20, right: 24, bottom: 38, left: 76 };
     const plotW = width - pad.left - pad.right;
     const plotH = height - pad.top - pad.bottom;
 
@@ -551,11 +797,49 @@
 
     container.innerHTML = `
       <div style="margin-bottom:8px;">${legend}</div>
-      <svg viewBox="0 0 ${width} ${height}" role="img">
+      <svg id="timelineSvg" viewBox="0 0 ${width} ${height}" role="img">
         ${gridSvg}
         ${linesSvg}
+        <line id="timelineCrosshair" x1="0" y1="${pad.top}" x2="0" y2="${pad.top + plotH}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="4,3" visibility="hidden" />
+        <g id="timelineHoverDots"></g>
+        <rect id="timelineOverlay" x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair;" />
       </svg>
     `;
+
+    const svg = container.querySelector("#timelineSvg");
+    const overlay = container.querySelector("#timelineOverlay");
+    const crosshair = container.querySelector("#timelineCrosshair");
+    const hoverDots = container.querySelector("#timelineHoverDots");
+
+    overlay.addEventListener("mousemove", (evt) => {
+      const rect = svg.getBoundingClientRect();
+      const svgX = ((evt.clientX - rect.left) / rect.width) * width;
+      const clampedX = Math.max(pad.left, Math.min(pad.left + plotW, svgX));
+      const t = ((clampedX - pad.left) / plotW) * maxT;
+
+      crosshair.setAttribute("x1", clampedX.toFixed(1));
+      crosshair.setAttribute("x2", clampedX.toFixed(1));
+      crosshair.setAttribute("visibility", "visible");
+
+      let dotsHtml = "";
+      let tipRows = `<div style="color:#94a3b8;margin-bottom:4px;">t = ${formatMs(t)}</div>`;
+      for (const r of series) {
+        const rss = interpolateRss(r.memory_timeline, t);
+        if (rss !== null) {
+          const cy = yOf(rss);
+          dotsHtml += `<circle cx="${clampedX.toFixed(1)}" cy="${cy.toFixed(1)}" r="4" fill="${escapeHtml(r.color)}" stroke="#0b0f17" stroke-width="1.5" />`;
+          tipRows += `<div><span style="color:${escapeHtml(r.color)};">&#9679;</span> ${escapeHtml(r.label)}: ${formatBytes(rss)}</div>`;
+        }
+      }
+      hoverDots.innerHTML = dotsHtml;
+      showTooltip(evt, tipRows);
+    });
+
+    overlay.addEventListener("mouseleave", () => {
+      crosshair.setAttribute("visibility", "hidden");
+      hoverDots.innerHTML = "";
+      hideTooltip();
+    });
   }
 
   function renderMetricsTable(results, bestMs) {
@@ -567,12 +851,11 @@
             <tr>
               <td><span class="lang-dot" style="display:inline-block;margin-right:8px;background:${escapeHtml(r.color)}"></span><strong>${escapeHtml(r.label)}</strong></td>
               <td>${escapeHtml(r.mode)}</td>
-              <td colspan="10"><span class="badge-error">ERROR</span> ${escapeHtml(r.error || "Execution failed")}</td>
+              <td colspan="11"><span class="badge-error">ERROR</span> ${escapeHtml(r.error || "Execution failed")}</td>
             </tr>
           `;
         }
         const st = r.stats;
-        const cpuTotal = (st.mean_user_cpu_ms || 0) + (st.mean_kernel_cpu_ms || 0);
         let rel = "-";
         if (bestMs && bestMs > 0) {
           const ratio = st.median_ms / bestMs;
@@ -581,19 +864,35 @@
               ? `<span class="badge-fastest">1.00x fastest</span>`
               : `${ratio.toFixed(2)}x`;
         }
+        const outBadge =
+          r.output_verified === true
+            ? `<span class="badge-fastest">Match</span>`
+            : r.output_verified === false
+              ? `<span class="badge-error">Mismatch</span>`
+              : "-";
+        const netComputeStr =
+          st.net_compute_ms !== null && st.net_compute_ms !== undefined
+            ? `${formatMs(st.net_compute_ms)} <span class="muted" style="font-size:11px;">(boot ${formatMs(st.startup_overhead_ms)})</span>`
+            : "-";
+        const outlierBadge =
+          st.outlier_count > 0
+            ? ` <span class="badge-warn" title="IQR timing outliers">${st.outlier_count} out</span>`
+            : "";
+
         return `
           <tr>
-            <td><span class="lang-dot" style="display:inline-block;margin-right:8px;background:${escapeHtml(r.color)}"></span><strong>${escapeHtml(r.label)}</strong></td>
+            <td><span class="lang-dot" style="display:inline-block;margin-right:8px;background:${escapeHtml(r.color)}"></span><strong>${escapeHtml(r.label)}</strong>${outlierBadge}</td>
             <td>${escapeHtml(r.mode)}</td>
             <td class="num">${r.compile_time_ms !== null ? formatMs(r.compile_time_ms) : "-"}</td>
             <td class="num">${formatMs(st.min_ms)}</td>
             <td class="num"><strong>${formatMs(st.median_ms)}</strong></td>
-            <td class="num">${formatMs(st.mean_ms)}</td>
+            <td class="num">${netComputeStr}</td>
             <td class="num">${formatMs(st.p95_ms)}</td>
             <td class="num">&plusmn;${formatMs(st.stddev_ms)}</td>
-            <td class="num">${formatMs(cpuTotal)}</td>
+            <td class="num">${formatCycles(st.mean_cpu_cycles)}</td>
             <td class="num">${formatBytes(st.peak_rss_bytes)}</td>
             <td class="num">${Math.round(st.mean_page_faults || 0).toLocaleString()}</td>
+            <td class="num">${outBadge}</td>
             <td class="num">${rel}</td>
           </tr>
         `;
@@ -615,7 +914,7 @@
     tabs.innerHTML = results
       .map(
         (r, idx) =>
-          `<button class="output-tab ${idx === state.activeOutputIdx ? "active" : ""}" data-idx="${idx}">${escapeHtml(r.label)}</button>`
+          `<button class="output-tab ${idx === state.activeOutputIdx ? "active" : ""}" data-idx="${idx}">${escapeHtml(r.label)}${r.output_verified === false ? " (!)" : ""}</button>`
       )
       .join("");
 
@@ -642,7 +941,7 @@
       const perRun = cur.runs
         .map(
           (run, i) =>
-            `Run #${i + 1}: wall=${formatMs(run.wall_time_ms)}  cpu=${formatMs(run.total_cpu_ms)}  peak_rss=${formatBytes(run.peak_rss_bytes)}  faults=${run.page_faults}`
+            `Run #${i + 1}: wall=${formatMs(run.wall_time_ms)}  cycles=${formatCycles(run.cpu_cycles)}  peak_rss=${formatBytes(run.peak_rss_bytes)}  job_mem=${formatBytes(run.peak_job_memory_bytes)}  faults=${run.page_faults}${run.is_outlier ? "  [OUTLIER]" : ""}`
         )
         .join("\n");
       html += `<div class="muted"><strong>Per-Iteration Breakdown</strong></div><pre class="output-pre">${escapeHtml(perRun)}</pre>`;
@@ -673,17 +972,17 @@
   function exportCsv() {
     if (!state.lastSuite) return;
     const rows = [
-      "label,lang_id,mode,success,compile_ms,min_ms,median_ms,mean_ms,p95_ms,stddev_ms,peak_rss_bytes,user_cpu_ms,kernel_cpu_ms,error",
+      "label,lang_id,mode,success,compile_ms,min_ms,median_ms,mean_ms,p95_ms,stddev_ms,mean_cpu_cycles,peak_rss_bytes,peak_job_memory_bytes,startup_ms,net_compute_ms,output_verified,error",
     ];
     for (const r of state.lastSuite.results || []) {
       if (r.success && r.stats) {
         const s = r.stats;
         rows.push(
-          `"${r.label.replace(/"/g, '""')}",${r.lang_id},${r.mode},true,${r.compile_time_ms ?? ""},${s.min_ms},${s.median_ms},${s.mean_ms},${s.p95_ms},${s.stddev_ms},${s.peak_rss_bytes},${s.mean_user_cpu_ms},${s.mean_kernel_cpu_ms},`
+          `"${r.label.replace(/"/g, '""')}",${r.lang_id},${r.mode},true,${r.compile_time_ms ?? ""},${s.min_ms},${s.median_ms},${s.mean_ms},${s.p95_ms},${s.stddev_ms},${s.mean_cpu_cycles},${s.peak_rss_bytes},${s.peak_job_memory_bytes},${s.startup_overhead_ms ?? ""},${s.net_compute_ms ?? ""},${r.output_verified ?? ""},`
         );
       } else {
         rows.push(
-          `"${r.label.replace(/"/g, '""')}",${r.lang_id},${r.mode},false,,,,,,,,,,"${(r.error || "").replace(/"/g, '""')}"`
+          `"${r.label.replace(/"/g, '""')}",${r.lang_id},${r.mode},false,,,,,,,,,,,,,"${(r.error || "").replace(/"/g, '""')}"`
         );
       }
     }
@@ -695,18 +994,19 @@
     const ok = (state.lastSuite.results || []).filter((r) => r.success && r.stats);
     const best = ok.length ? Math.min(...ok.map((r) => r.stats.median_ms)) : null;
     const lines = [
-      "| Target | Mode | Compile | Min | Median | Mean | Peak RSS | Relative |",
-      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+      "| Target | Mode | Compile | Min | Median | Peak RSS | Cycles | Output | Relative |",
+      "| --- | --- | ---: | ---: | ---: | ---: | ---: | :---: | ---: |",
     ];
     for (const r of state.lastSuite.results || []) {
       if (r.success && r.stats) {
         const s = r.stats;
         const rel = best && best > 0 ? `${(s.median_ms / best).toFixed(2)}x` : "-";
+        const out = r.output_verified === true ? "Match" : r.output_verified === false ? "MISMATCH" : "-";
         lines.push(
-          `| ${r.label} | ${r.mode} | ${r.compile_time_ms !== null ? formatMs(r.compile_time_ms) : "-"} | ${formatMs(s.min_ms)} | **${formatMs(s.median_ms)}** | ${formatMs(s.mean_ms)} | ${formatBytes(s.peak_rss_bytes)} | ${rel} |`
+          `| ${r.label} | ${r.mode} | ${r.compile_time_ms !== null ? formatMs(r.compile_time_ms) : "-"} | ${formatMs(s.min_ms)} | **${formatMs(s.median_ms)}** | ${formatBytes(s.peak_rss_bytes)} | ${formatCycles(s.mean_cpu_cycles)} | ${out} | ${rel} |`
         );
       } else {
-        lines.push(`| ${r.label} | ${r.mode} | - | - | FAILED | - | - | - |`);
+        lines.push(`| ${r.label} | ${r.mode} | - | - | FAILED | - | - | - | - |`);
       }
     }
     const md = lines.join("\n");

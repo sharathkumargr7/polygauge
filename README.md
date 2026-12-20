@@ -8,7 +8,9 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Rust 2021](https://img.shields.io/badge/rust-2021-orange.svg)](Cargo.toml)
 
-Run **any programming language** side-by-side—locally on bare metal or inside isolated Docker containers—and inspect exact execution times, peak memory footprint, page faults, CPU time, and live RSS-over-time curves in a single self-contained native binary.
+Run **any programming language** side-by-side—locally on bare metal or inside isolated Docker containers—and inspect exact execution times, peak memory footprint, CPU cycles, page faults, startup overhead vs. net compute, and live RSS-over-time curves in a single self-contained native binary.
+
+![PolyGauge Web Dashboard](docs/dashboard.png)
 
 ---
 
@@ -16,13 +18,16 @@ Run **any programming language** side-by-side—locally on bare metal or inside 
 
 - **Any Programming Language:** Ships with **22 preconfigured languages** (`C`, `C++`, `Rust`, `Go`, `Zig`, `Python`, `JavaScript`, `TypeScript`, `Java`, `C#`, `Ruby`, `PHP`, `Lua`, `Perl`, `Dart`, `Swift`, `Kotlin`, `Haskell`, `Julia`, `R`, `Bash`, `PowerShell`) and lets you add *any* compiler, interpreter, or custom language via the **Languages** tab or `languages.json`.
 - **Direct OS Kernel Profiling (No Wrapper Overhead):**
-  - **Windows:** Native Win32 `K32GetProcessMemoryInfo` (`PeakWorkingSetSize`, `PeakPagefileUsage`, `PageFaultCount`), `GetProcessTimes` (user + kernel CPU time), and `WaitForSingleObject` for exact kernel wakeups and timeouts.
-  - **Linux & macOS:** Native `wait4` (`rusage`: `ru_maxrss`, `ru_utime`, `ru_stime`, page faults) plus live `/proc/<pid>/status` memory timeline sampling.
+  - **Windows:** Native Win32 **Job Objects** (entire process-tree memory accounting + `--max-memory` enforcement), `QueryProcessCycleTime` (exact hardware CPU cycles), `K32GetProcessMemoryInfo` (`PeakWorkingSetSize`, `PeakPagefileUsage`, `PageFaultCount`), `GetProcessTimes`, and `WaitForSingleObject`.
+  - **Linux & macOS:** Native `wait4` (`rusage`: `ru_maxrss`, `ru_utime`, `ru_stime`, page faults), Linux `RLIMIT_AS` memory caps, plus live `/proc/<pid>/status` memory timeline sampling.
+- **Output Verification & Startup Calibration:**
+  - Automatically verifies identical `stdout` across all languages (consensus check + mismatch alerts) so a buggy "fast" implementation can't silently win.
+  - Optional `--calibrate` mode measures each runtime's empty-program baseline to separate **runtime boot overhead** from **net algorithm compute time**.
 - **Hybrid Local + Docker Execution:**
   - Benchmarks installed compilers/interpreters directly on bare metal for lowest-jitter timing.
   - Toggle **Docker** per card (or `--docker` in CLI) to run languages you don't have installed locally inside `--network none` containers—executing warmup + measured runs inside a single container to exclude container cold-start overhead.
-- **Interactive Offline Web Arena + CLI:**
-  - Side-by-side code editor cards, 4 built-in benchmark presets (*Prime Sieve 1M*, *Recursive Fibonacci*, *Memory Sort 500K*, *40 MB Allocation Stress*), custom offline SVG charts (Min/Median/Max whiskers, Peak RSS bars, live RSS-over-time curves), local run history, and 1-click **Markdown / CSV / JSON** export.
+- **Interactive Offline Web Arena + Shareable Suites:**
+  - Side-by-side code editor cards, 4 built-in benchmark presets (*Prime Sieve 1M*, *Recursive Fibonacci*, *Memory Sort 500K*, *40 MB Allocation Stress*), interactive SVG hover tooltips & crosshairs on live RSS-over-time curves, per-run distribution dots with **Tukey IQR outlier flagging**, portable `.polygauge.json` suite import/export (runnable in both Web UI and CLI), and 1-click **Markdown / CSV / JSON** export.
 - **Zero External Dependencies:** Compiles offline using only Rust `std` with the entire Web UI embedded into the binary.
 
 ---
@@ -61,6 +66,12 @@ cargo build --release
 
 # Benchmark individual source files side-by-side
 ./target/release/polygauge run examples/prime_sieve/sieve.rs examples/prime_sieve/sieve.py examples/prime_sieve/sieve.js --runs 10 --warmup 2
+
+# Benchmark with startup calibration & hard 256 MB memory limit
+./target/release/polygauge run examples/prime_sieve/sieve.rs examples/prime_sieve/sieve.py --runs 10 --calibrate --max-memory 256
+
+# Run a shareable .polygauge.json suite exported from the Web UI
+./target/release/polygauge suite suite.polygauge.json --export md
 
 # Benchmark every recognized source file in a folder and export Markdown
 ./target/release/polygauge suite examples/prime_sieve --runs 5 --export md --out report.md
